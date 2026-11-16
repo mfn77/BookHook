@@ -17,6 +17,16 @@ import {
 } from "./app.js";
 
 /*
+ * A gift is only still owed while both people are members. Deleting a member removes their profile, but
+ * past draws keep the pairs they were in; without this check those gifts would stay "pending" for ever,
+ * for the admin and for the member on the other side. Finished gifts stay in the history either way.
+ * If the member list could not be loaded at all, nothing is hidden.
+ */
+function pairStillOwed(p){
+  if(Object.keys(usersCache).length===0) return true;
+  return !!usersCache[p.giverUid] && !!usersCache[p.receiverUid];
+}
+/*
  * Every pair in every draw has one giftRequests/{weekStart_giver_receiver} document. Fetch them all in
  * parallel, so the load time stays close to a single request however many weeks the club has.
  */
@@ -24,7 +34,7 @@ async function fetchAllGiftRequests(){
   const reqIds = [];
   drawsCache.forEach(d=>{
     (d.pairs||[]).forEach(p=>{
-      if(p.receiverUid) reqIds.push(`${d.weekStart}_${p.giverUid}_${p.receiverUid}`);
+      if(p.receiverUid && pairStillOwed(p)) reqIds.push(`${d.weekStart}_${p.giverUid}_${p.receiverUid}`);
     });
   });
   /*
@@ -52,7 +62,7 @@ async function renderQpGiftCard(){
   let pending = null;
   try{ const snap = await getDoc(doc(db,'quarterlyGiftPending','current')); pending = snap.exists() ? snap.data() : null; }catch(e){ return; }
   if(!pending){ wrap.style.display = 'none'; return; }
-  const myPairs = (pending.pairs||[]).filter(p=> p.giverUid===currentUid || p.receiverUid===currentUid);
+  const myPairs = (pending.pairs||[]).filter(p=> (p.giverUid===currentUid || p.receiverUid===currentUid) && pairStillOwed(p));
   if(myPairs.length===0){ wrap.style.display = 'none'; return; }
 
   if(!pending.applied){
@@ -181,6 +191,7 @@ export async function renderGiftsTab(){
       const isReceiver = p.receiverUid===currentUid;
       const isGiver = p.giverUid===currentUid && p.receiverUid;
       if(!isReceiver && !isGiver) continue;
+      if(!pairStillOwed(p)) continue; // the other member was deleted
       const reqId = `${d.weekStart}_${p.giverUid}_${p.receiverUid}`;
       const req = reqMap[reqId];
       if(req && req.received) continue; // finished gifts are only listed in the history
@@ -289,7 +300,7 @@ function buildAdminPendingHtml(reqMap){
   for(const d of drawsCache){
     if(!d.pairs) continue;
     for(const p of d.pairs){
-      if(!p.receiverUid) continue;
+      if(!p.receiverUid || !pairStillOwed(p)) continue;
       const reqId = `${d.weekStart}_${p.giverUid}_${p.receiverUid}`;
       const req = reqMap[reqId];
       if(req && req.received) continue;
