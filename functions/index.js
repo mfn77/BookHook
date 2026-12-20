@@ -430,6 +430,39 @@ function shuffleBackend(arr) {
  * browser loads the same file), so it is loaded here with import().
  */
 const loadLottery = () => import("./shared/lottery.js");
+
+/*
+ * Weekly lottery pauses are separate from reading records. Only this authenticated callable
+ * can write them; a transaction enforces the quota even with simultaneous devices.
+ */
+exports.weeklyLotteryOptOut = onCall(async (request) => {
+  const uid = request.auth && request.auth.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Sign in first.");
+  const { lotteryOptOutState, changeLotteryOptOut } = await loadLottery();
+  const userRef = db.collection("users").doc(uid);
+  const pauseRef = db.collection("weeklyLotteryOptOuts").doc(uid);
+  const data = request.data || {};
+  const wantsChange = data.optOut !== undefined;
+  if (wantsChange && (typeof data.optOut !== "boolean" || typeof data.weekStart !== "string")) {
+    throw new HttpsError("invalid-argument", "weekStart and optOut are required.");
+  }
+  return db.runTransaction(async (tx) => {
+    const user = await tx.get(userRef);
+    if (!user.exists || user.data().banned || user.data().deleted) {
+      throw new HttpsError("permission-denied", "Active membership is required.");
+    }
+    const snap = await tx.get(pauseRef);
+    const weeks = snap.exists ? snap.data().weeks || [] : [];
+    const now = new Date(); // server clock, recalculated on transaction retries
+    if (!wantsChange) return lotteryOptOutState(weeks, now);
+    const result = changeLotteryOptOut(weeks, data.weekStart, data.optOut, now);
+    if (result.error === "deadline") throw new HttpsError("failed-precondition", "The booking deadline has passed.", { reason: "deadline" });
+    if (result.error === "limit") throw new HttpsError("resource-exhausted", "Monthly limit reached.", { reason: "limit" });
+    if (result.weeks !== weeks) tx.set(pauseRef, { weeks: result.weeks });
+    return result.state;
+  });
+});
+
 // Server version of the app's computeWeekStats.
 async function computeWeekStatsBackend(mondayStr) {
   const dates = weekDatesFrom(mondayStr);
@@ -443,7 +476,11 @@ async function computeWeekStatsBackend(mondayStr) {
       return map;
     })
   );
-  const usersSnap = await db.collection("users").get();
+  const [usersSnap, pausesSnap] = await Promise.all([
+    db.collection("users").get(),
+    db.collection("weeklyLotteryOptOuts").where("weeks", "array-contains", mondayStr).get()
+  ]);
+  const optedOut = new Set(pausesSnap.docs.map(d => d.id));
   const todayLogical = logicalDateStrFromIso(new Date().toISOString());
   const stats = [];
   usersSnap.forEach((userDoc) => {
@@ -454,7 +491,7 @@ async function computeWeekStatsBackend(mondayStr) {
     const joinedT = u.createdAt ? new Date(u.createdAt) : null;
     const joinedAt = joinedT && !isNaN(joinedT) ? joinedT.toISOString() : "";
     if (joinDs && joinDs > weekMondayStr && joinDs <= weekSundayStr) {
-      stats.push({ uid, name: u.name || "?", miss: 0, read: 0, marked: 0, joinDate: joinDs || "", joinedAt });
+      stats.push({ uid, name: u.name || "?", miss: 0, read: 0, marked: 0, joinDate: joinDs || "", joinedAt, lotteryOptOut: optedOut.has(uid) });
       return;
     }
     /*
@@ -467,7 +504,7 @@ async function computeWeekStatsBackend(mondayStr) {
       if (rec) { if (rec.status === "skip") miss++; else if (rec.status === "read") read++; }
       else if (ds < todayLogical && ds >= CLUB_START_DATE && !(joinDs && ds < joinDs)) miss++;
     });
-    stats.push({ uid, name: u.name || "?", miss, read, marked: miss + read, joinDate: joinDs || "", joinedAt });
+    stats.push({ uid, name: u.name || "?", miss, read, marked: miss + read, joinDate: joinDs || "", joinedAt, lotteryOptOut: optedOut.has(uid) });
   });
   return stats;
 }
@@ -521,7 +558,7 @@ async function finalizeWeekBackend(mondayStr) {
   const { giverCount, safeCount, pairs } = runLottery(stats, previousWinners, winCounts, totalGiftsGivenSoFar);
   const weekEnd = addDaysToDateStr(mondayStr, 6);
   // algo records which rule version produced the draw; the app's "Why?" view shows it.
-  const data = { weekStart: mondayStr, weekEnd, giverCount, safeCount, pairs, generatedAt: new Date().toISOString(), algo: LOTTERY_ALGO };
+  const data = { weekStart: mondayStr, weekEnd, giverCount, safeCount, pairs, optedOutUids: stats.filter(s => s.lotteryOptOut).map(s => s.uid), generatedAt: new Date().toISOString(), algo: LOTTERY_ALGO };
   let didWrite = false;
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(drawRef);
