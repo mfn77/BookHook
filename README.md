@@ -26,6 +26,9 @@ BookHook is a Firebase-based Progressive Web App (PWA) built for a private book 
 ### Lottery and Gift Books
 
 - Members who miss two or more days in a week are automatically entered into a fairness-weighted lottery against members with a clean or single-pass record.
+- Members can opt out of the **next reading week's** gift draw under Settings → App settings → Gift draw. A week runs from Monday 06:00 to the following Monday 06:00 (Türkiye time). The reservation can be made or cancelled until the start of that week. At 06:00 the preference is locked and the setting advances to the next week.
+- Each calendar month allows two opted-out weeks (charged to the month of the week's Monday, not the day of booking). Cancelling before the deadline restores the allowance. Opted-out members neither give nor receive gifts for that week; normal reading records, streaks, badges, and the separate shared-book draw are unaffected.
+- The authenticated `weeklyLotteryOptOut` callable validates the server clock and monthly limit in a Firestore transaction. Reservations are stored separately in `weeklyLotteryOptOuts/{uid}` and cannot be changed directly from clients. Both the scheduled weekly draw and admin redraws respect them.
 - The receiving member can search for and select the book they want (with automatic cover art), with address and phone number pre-filled from their profile.
 - A shipped/received confirmation flow tracks the full lifecycle of each gift, with history for completed exchanges.
 
@@ -146,6 +149,19 @@ This provisions four functions:
 - `profileCompletionReminderMorning` / `profileCompletionReminderEvening` - scheduled functions that run daily at 10:00 and 20:00 (Europe/Istanbul time) and notify any member with an incomplete profile (missing surname, phone, or address) until they fill it in. This exists only for members who joined before profile completion became mandatory at sign-up.
 
 All scheduled functions require Cloud Scheduler, which is only available on the Blaze plan.
+
+#### Weekly draw opt-out deployment
+
+Deploy the rules and both affected functions from this code version before publishing the updated web app (including the `test/` copy):
+
+```
+firebase deploy --only firestore:rules,functions:weeklyLotteryOptOut,functions:weeklyLotteryDraw
+```
+
+No migration or custom composite index is required; members without reservations participate as before. The rules must be deployed so reports and redraws can read the reservation collection. Real draws can only be made for completed weeks; the manual simulation remains independent.
+
+Run the dependency-free tests with `node --test functions/shared/lottery.test.js`.
+
 
 ### Google Books API Key (optional)
 

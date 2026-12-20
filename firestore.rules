@@ -48,6 +48,13 @@ service cloud.firestore {
       );
     }
 
+    // Only the callable can reserve/cancel pauses (server clock and monthly quota).
+    // Members can see the weekly participation status in the club reading reports.
+    match /weeklyLotteryOptOuts/{uid} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
     match /draws/{weekId} {
       allow read: if isSignedIn();
       allow write: if isAdmin();
