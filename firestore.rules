@@ -20,7 +20,7 @@ service cloud.firestore {
       allow read: if isSignedIn();
       allow create: if isSignedIn() && request.auth.uid == uid && request.resource.data.role == 'member';
       allow update: if isSignedIn() && (
-        request.auth.uid == uid ||
+        (request.auth.uid == uid && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isOwner', 'banned', 'deleted'])) ||
         (isAdmin() && !isOwnerUid(uid))
       );
       allow delete: if isAdmin() && !isOwnerUid(uid);
@@ -145,13 +145,17 @@ service cloud.firestore {
       allow read: if isSignedIn();
       allow write: if false;
 
+      function sharedBookPhase() {
+        return get(/databases/$(database)/documents/quarterlyPick/$(docId)).data.phase;
+      }
       match /nominations/{nomId} {
         allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn();
+        allow create, update: if isSignedIn() && sharedBookPhase() in ['nominating', 'objecting'];
+        allow delete: if isSignedIn() && sharedBookPhase() == 'nominating';
       }
       match /rounds/{roundId}/matches/{matchId} {
         allow read: if isSignedIn();
-        allow update: if isSignedIn();
+        allow update: if isSignedIn() && sharedBookPhase() == 'voting';
       }
     }
     match /quarterlyPickHistory/{id} {

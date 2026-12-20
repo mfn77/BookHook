@@ -163,6 +163,19 @@ No migration or custom composite index is required; members without reservations
 Run the dependency-free tests with `node --test functions/shared/lottery.test.js`.
 
 
+#### Shared book selection and reset
+
+- A new shared book requires at least three distinct active nominations. If the two-day nomination period or the one-day objection period ends with fewer than three, nominations reopen for two days, keeping valid suggestions and excluding objected-to books. No book is selected automatically.
+- The knockout bracket keeps all eligible books. If the number is not a power of two, randomly allocated byes advance to the next round; no nomination is silently discarded.
+- In **Settings → Administration → Maintenance tools and draw management → Shared book management**, admins can cancel a current reading period, then independently restart nominations. A cancelled reading period stays paused until the second button is used. Cancellation is archived without creating a penalty gift draw; previous gift requests and personal libraries are preserved. The new selection starts with empty nominations and votes.
+- Deploy the updated rules and both affected functions before publishing the web app:
+
+```
+firebase deploy --only firestore:rules,functions:quarterlyPickTick,functions:adminQuarterlyBook
+```
+
+- Run the shared-book selection tests with `node --test functions/shared/quarterly.test.js`.
+
 ### Google Books API Key (optional)
 
 Open Library is used as the primary book data source and requires no API key. If you want to configure Google Books as a more reliable fallback, add your own key to the `GOOGLE_BOOKS_API_KEY` constant in `js/app.js`, and restrict it to your domain in Google Cloud Console.
