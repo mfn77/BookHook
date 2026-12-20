@@ -773,7 +773,7 @@ Bu kitabın bu okuyucuya neden uygun olabileceğini Türkçe 4-5 cümleyle anlat
 
 /*
  * Quarterly shared-book pick (tournament voting). Every phase change (nominations -> objections ->
- * voting rounds -> reading -> next cycle) is done here by one "tick" job that runs every 15 minutes, so
+ * voting rounds -> reading -> next cycle) is done here by one "tick" job that runs every 2 minutes, so
  * the pick moves on even if nobody opens the app. Nominating, objecting and voting are done in the app
  * with Firestore transactions; only the time-based transitions live here.
  */
@@ -795,16 +795,7 @@ function addMonthsIso(iso, months) {
   d.setMonth(d.getMonth() + months);
   return d.toISOString();
 }
-/*
- * Bracket size: the largest power of two that fits the nominations (4-7 -> 4, 8-15 -> 8, 16-31 -> 16,
- * and 2-3 -> 2).
- */
-function bracketSizeForCount(n) {
-  if (n < 2) return n;
-  let size = 2;
-  while (size * 2 <= n) size *= 2;
-  return size;
-}
+const loadQuarterlyRules = () => import("./shared/quarterly.js");
 async function notifyAllBackend(message, linkTab) {
   const usersSnap = await db.collection("users").get();
   await Promise.all(usersSnap.docs.map((d) => {
@@ -833,19 +824,125 @@ async function postQuarterly(subtype, data) {
   await createPostBackend("quarterly_pick", { subtype, ...data }, QP_OWNER_UID, await qpOwnerName());
 }
 const QP_REF = () => db.collection("quarterlyPick").doc("current");
+const QP_LOCK_REF = () => db.collection("quarterlyPickLocks").doc("current");
+// Scheduler and admin controls share a lease. Its duration exceeds both function timeouts;
+// an interrupted function does not permanently block subsequent operations.
+async function withQuarterlyLock(operation, failIfBusy=false) {
+  const ref = QP_LOCK_REF();
+  const token = require("node:crypto").randomUUID();
+  const acquired = await db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    if (snap.exists && snap.data().expiresAt > Date.now()) return false;
+    tx.set(ref,{ token, expiresAt: Date.now()+360000 });
+    return true;
+  });
+  if (!acquired) {
+    if (failIfBusy) throw new HttpsError("aborted", "Quarterly book is being updated. Try again shortly.");
+    return;
+  }
+  try { return await operation(); }
+  finally {
+    await db.runTransaction(async tx => {
+      const snap=await tx.get(ref);
+      if(snap.exists && snap.data().token===token) tx.delete(ref);
+    });
+  }
+}
+function qpNominationState(cycleNumber, now, reopened=false) {
+  return { phase:"nominating", cycleNumber, phaseStartedAt:now,
+    phaseEndsAt:addDaysIso(now,QP_NOMINATION_DAYS), nearEndPosted:false, reopenedForMinimum:reopened };
+}
+async function qpAnnounceNominations(reopened=false) {
+  const {QP_MIN_NOMINATIONS}=await loadQuarterlyRules();
+  await postQuarterly(reopened?"nominations_reopened":"nominations_open",{days:QP_NOMINATION_DAYS,minimum:QP_MIN_NOMINATIONS});
+  await notifyAllBackend(reopened
+    ? `📚 Henüz ${QP_MIN_NOMINATIONS} farklı kitap önerisi yok. Geçerli öneriler korunarak ${QP_NOMINATION_DAYS} günlük yeni öneri süresi başladı!`
+    : `📚 Yeni ortak kitap önerileri başladı! ${QP_NOMINATION_DAYS} gün içinde en fazla 3 kitap önerebilirsin. Oylama için en az ${QP_MIN_NOMINATIONS} farklı kitap gerekli.`, "recs");
+}
+async function qpDeleteDocs(docs) {
+  for(let i=0;i<docs.length;i+=400){
+    const batch=db.batch();
+    docs.slice(i,i+400).forEach(d=>batch.delete(d.ref));
+    await batch.commit();
+  }
+}
+async function qpClearSelectionCollections() {
+  await qpDeleteDocs((await QP_REF().collection("nominations").get()).docs);
+  const rounds=await QP_REF().collection("rounds").listDocuments();
+  for(const round of rounds){
+    await qpDeleteDocs((await round.collection("matches").get()).docs);
+    await round.delete();
+  }
+}
+// Keep real reading/discussion history under the archived cycle, never in the next book's
+// subcollections. Personal libraries, reviews and existing gift requests are untouched.
+async function qpArchiveReadingDetails(cycleNumber) {
+  const archive=db.collection("quarterlyPickHistory").doc(String(cycleNumber));
+  for(const name of ["finishAnswers","discussionMessages"]){
+    const snap=await QP_REF().collection(name).get();
+    for(let i=0;i<snap.docs.length;i+=200){
+      const batch=db.batch();
+      snap.docs.slice(i,i+200).forEach(d=>{
+        batch.set(archive.collection(name).doc(d.id),d.data());
+        batch.delete(d.ref);
+      });
+      await batch.commit();
+    }
+  }
+}
+function qpSlot(n) {
+  return {uid:n.uid,name:n.name||"",bookTitle:n.bookTitle,bookAuthor:n.bookAuthor||"",bookCover:n.bookCover||""};
+}
+// Cancel and restart are separate, explicit, admin-authenticated operations. The UI sends
+// the cycle number it displayed so a stale confirmation cannot cancel another book.
+exports.adminQuarterlyBook = onCall({timeoutSeconds:300}, async request => {
+  const uid=request.auth && request.auth.uid;
+  if(!uid) throw new HttpsError("unauthenticated","Sign in first.");
+  const {action,cycleNumber}=request.data||{};
+  if(!["cancel","restart"].includes(action)||!Number.isInteger(cycleNumber)) throw new HttpsError("invalid-argument","Invalid action or cycle.");
+  const assertAdmin=async()=>{
+    const caller=await db.collection("users").doc(uid).get();
+    if(!caller.exists||caller.data().role!=="admin"||caller.data().banned||caller.data().deleted)
+      throw new HttpsError("permission-denied","Administrator access required.");
+  };
+  await assertAdmin(); // unauthorized callers must not acquire the scheduler lock
+  return withQuarterlyLock(async()=>{
+    await assertAdmin();
+    const {quarterlyAdminActionAllowed}=await loadQuarterlyRules();
+    const snap=await QP_REF().get(), data=snap.data();
+    if(!snap.exists||data.cycleNumber!==cycleNumber||!quarterlyAdminActionAllowed(action,data.phase))
+      throw new HttpsError("failed-precondition","The shared-book state changed. Refresh and try again.");
+    if(action==="cancel"){
+      const now=new Date().toISOString();
+      // Atomically end the reading period and archive its state. Never run the gift penalty
+      // draw for an administratively cancelled cycle.
+      const batch=db.batch();
+      batch.set(db.collection("quarterlyPickHistory").doc(String(cycleNumber)),{
+        cycleNumber, status:"cancelled", winnerTitle:data.winnerTitle||null,
+        winnerAuthor:data.winnerAuthor||null,winnerCover:data.winnerCover||null,
+        winnerNominatedByName:data.winnerNominatedByName||null,
+        readingStartedAt:data.readingStartedAt||null,readingEndsAt:data.readingEndsAt||null,
+        finishedBy:data.finishedBy||[],cancelledAt:now,cancelledBy:uid
+      },{merge:true});
+      batch.set(QP_REF(),{phase:"cancelled",cycleNumber,cancelledAt:now,cancelledTitle:data.winnerTitle||"",cancelledAuthor:data.winnerAuthor||""});
+      await batch.commit();
+      await postQuarterly("book_cancelled",{bookTitle:data.winnerTitle||"",bookAuthor:data.winnerAuthor||""});
+      await notifyAllBackend(`📚 "${data.winnerTitle||"Ortak kitap"}" okuma dönemi iptal edildi. Yeni öneri süreci yönetici tarafından başlatılacak.`,"recs");
+      return {phase:"cancelled",cycleNumber};
+    }
+    // A retry after failed cleanup is safe: documents already archived/deleted are skipped.
+    await qpArchiveReadingDetails(cycleNumber);
+    await qpClearSelectionCollections();
+    await qpStartNominationPhase(data);
+    return {phase:"nominating",cycleNumber:cycleNumber+1};
+  },true);
+});
 
 async function qpStartNominationPhase(prevData) {
   const now = new Date().toISOString();
   const cycleNumber = prevData ? (prevData.cycleNumber || 0) + 1 : 1;
-  await QP_REF().set({
-    phase: "nominating",
-    cycleNumber,
-    phaseStartedAt: now,
-    phaseEndsAt: addDaysIso(now, QP_NOMINATION_DAYS),
-    nearEndPosted: false,
-  });
-  await postQuarterly("nominations_open", { days: QP_NOMINATION_DAYS });
-  await notifyAllBackend(`📚 Yeni ortak kitap önerileri başladı! ${QP_NOMINATION_DAYS} gün içinde en fazla 3 kitap önerebilirsin.`, "recs");
+  await QP_REF().set(qpNominationState(cycleNumber,now));
+  await qpAnnounceNominations();
 }
 
 /*
@@ -962,84 +1059,56 @@ async function qpArchiveAndRestart(data) {
     readingEndsAt: data.readingEndsAt || null,
     finishedAt: new Date().toISOString(),
   });
-  const nomSnap = await QP_REF().collection("nominations").get();
-  if (!nomSnap.empty) {
-    const batch = db.batch();
-    nomSnap.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
-  }
-  const roundDocs = await QP_REF().collection("rounds").listDocuments();
-  for (const roundDoc of roundDocs) {
-    const matchesSnap = await roundDoc.collection("matches").get();
-    if (!matchesSnap.empty) {
-      const batch = db.batch();
-      matchesSnap.forEach((d) => batch.delete(d.ref));
-      await batch.commit();
-    }
-  }
+  await qpArchiveReadingDetails(data.cycleNumber);
+  await qpClearSelectionCollections();
   await qpStartNominationPhase(data);
 }
 
-async function qpFinalizeNominating() {
-  const now = new Date().toISOString();
-  await QP_REF().update({
-    phase: "objecting",
-    phaseStartedAt: now,
-    phaseEndsAt: addDaysIso(now, QP_OBJECTION_DAYS),
-    nearEndPosted: false,
-  });
-  await postQuarterly("objecting_open", { days: QP_OBJECTION_DAYS });
-  await notifyAllBackend(`🔎 1 günlük itiraz süresi başladı! Yakın zamanda okuduğun bir öneri varsa "Öneriler" sekmesinden itiraz edebilirsin.`, "recs");
-}
-
-async function qpFinalizeObjecting(data) {
-  const nomSnap = await QP_REF().collection("nominations").where("status", "==", "active").get();
-  const activeNoms = nomSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  const bracketSize = bracketSizeForCount(activeNoms.length);
-
-  if (bracketSize < 2) {
-    if (activeNoms.length === 1) {
-      const only = activeNoms[0];
-      const now = new Date().toISOString();
-      await QP_REF().update({
-        phase: "reading",
-        winnerTitle: only.bookTitle, winnerAuthor: only.bookAuthor || "", winnerCover: only.bookCover || "",
-        winnerNominatedBy: only.uid, winnerNominatedByName: only.name || "",
-        readingStartedAt: now, readingEndsAt: addMonthsIso(now, QP_READING_MONTHS),
-      });
-      await postQuarterly("final_winner", { bookTitle: only.bookTitle, bookAuthor: only.bookAuthor || "", bookCover: only.bookCover || "" });
-      await notifyAllBackend(`🏆 Yeni ortak kitap seçildi: "${only.bookTitle}"! 3 ay boyunca bunu okuyacağız.`, "recs");
-      await qpApplyPendingGiftLottery({ bookTitle: only.bookTitle, bookAuthor: only.bookAuthor || "", bookCover: only.bookCover || "" });
-      await qpAddWinnerToEveryonesWantToRead({ bookTitle: only.bookTitle, bookAuthor: only.bookAuthor || "", bookCover: only.bookCover || "" });
-    } else {
-      await qpStartNominationPhase(data);
+// Count and advance in a transaction, so a simultaneous objection cannot start voting
+// with fewer than three books. Client writes also check the current phase in Firestore rules.
+async function qpFinalizeSelectionPhase(data) {
+  const {distinctActiveNominations,quarterlySelectionAction,planQuarterlyBracket}=await loadQuarterlyRules();
+  const ref=QP_REF();
+  const result=await db.runTransaction(async tx=>{
+    const current=await tx.get(ref);
+    if(!current.exists||current.data().cycleNumber!==data.cycleNumber||current.data().phase!==data.phase) return null;
+    const snap=await tx.get(ref.collection("nominations"));
+    const nominations=snap.docs.map(d=>({id:d.id,...d.data()}));
+    nominations.sort((a,b)=>String(a.createdAt||"").localeCompare(String(b.createdAt||""))||a.id.localeCompare(b.id));
+    const activeNoms=distinctActiveNominations(nominations);
+    const action=quarterlySelectionAction(data.phase,activeNoms.length);
+    const now=new Date().toISOString();
+    if(action==="reopen"){
+      // Keep all active suggestions; discard rejected slots and restore those nomination rights.
+      snap.docs.filter(d=>d.data().status!=="active").forEach(d=>tx.delete(d.ref));
+      tx.set(ref,qpNominationState(data.cycleNumber,now,true));
+      return {action};
     }
+    if(action==="objecting"){
+      tx.update(ref,{phase:"objecting",phaseStartedAt:now,phaseEndsAt:addDaysIso(now,QP_OBJECTION_DAYS),nearEndPosted:false});
+      return {action};
+    }
+    if(action!=="voting") return null;
+    const {bracketSize,totalRounds,matches,byes}=planQuarterlyBracket(shuffleBackend(activeNoms));
+    matches.forEach(([a,b],i)=>{
+      const matchRef=ref.collection("rounds").doc("1").collection("matches").doc(`m${i}`);
+      tx.set(matchRef,{slotA:qpSlot(a),slotB:qpSlot(b),votesA:[],votesB:[],winnerSlot:null});
+    });
+    tx.update(ref,{
+      phase:"voting",round:1,totalRounds,bracketSize,candidateCount:activeNoms.length,roundByes:byes.map(qpSlot),
+      phaseStartedAt:now,phaseEndsAt:addDaysIso(now,QP_VOTING_ROUND_DAYS),nearEndPosted:false,fullyVotedAt:null
+    });
+    return {action,totalRounds,candidateCount:activeNoms.length,matchCount:matches.length};
+  });
+  if(!result) return;
+  if(result.action==="reopen") return qpAnnounceNominations(true);
+  if(result.action==="objecting"){
+    await postQuarterly("objecting_open",{days:QP_OBJECTION_DAYS});
+    await notifyAllBackend('🔎 1 günlük itiraz süresi başladı! Yakın zamanda okuduğun bir öneri varsa "Öneriler" sekmesinden itiraz edebilirsin.',"recs");
     return;
   }
-
-  const chosen = shuffleBackend(activeNoms).slice(0, bracketSize);
-  const bracketOrder = shuffleBackend(chosen);
-  const totalRounds = Math.log2(bracketSize);
-  const now = new Date().toISOString();
-
-  const batch = db.batch();
-  for (let i = 0; i < bracketOrder.length; i += 2) {
-    const a = bracketOrder[i], b = bracketOrder[i + 1];
-    const matchRef = QP_REF().collection("rounds").doc("1").collection("matches").doc(`m${i / 2}`);
-    batch.set(matchRef, {
-      slotA: { uid: a.uid, name: a.name, bookTitle: a.bookTitle, bookAuthor: a.bookAuthor || "", bookCover: a.bookCover || "" },
-      slotB: { uid: b.uid, name: b.name, bookTitle: b.bookTitle, bookAuthor: b.bookAuthor || "", bookCover: b.bookCover || "" },
-      votesA: [], votesB: [], winnerSlot: null,
-    });
-  }
-  await batch.commit();
-
-  await QP_REF().update({
-    phase: "voting", round: 1, totalRounds, bracketSize,
-    phaseStartedAt: now, phaseEndsAt: addDaysIso(now, QP_VOTING_ROUND_DAYS), nearEndPosted: false, fullyVotedAt: null,
-  });
-  await postQuarterly("round_start", { round: 1, totalRounds, bracketSize, matchCount: bracketOrder.length / 2 });
-  await notifyAllBackend(`🗳️ Ortak kitap turnuvası başladı! ${bracketSize} kitap arasından oylamalar açıldı.`, "recs");
+  await postQuarterly("round_start",{round:1,totalRounds:result.totalRounds,bracketSize:result.candidateCount,matchCount:result.matchCount});
+  await notifyAllBackend(`🗳️ Ortak kitap turnuvası başladı! ${result.candidateCount} kitap yarışıyor. Oylamalar açıldı.`,"recs");
 }
 
 async function qpFinalizeRound(data) {
@@ -1072,20 +1141,20 @@ async function qpFinalizeRound(data) {
   }
 
   const nextRound = data.round + 1;
-  const winners = results.map((r) => r.winner);
+  const {advanceQuarterlyBracket}=await loadQuarterlyRules();
+  const winners = advanceQuarterlyBracket(results.map(r=>r.winner),data.roundByes||[]);
   const nextRoundRef = QP_REF().collection("rounds").doc(String(nextRound));
   const batch = db.batch();
   for (let i = 0; i < winners.length; i += 2) {
     const matchRef = nextRoundRef.collection("matches").doc(`m${i / 2}`);
     batch.set(matchRef, { slotA: winners[i], slotB: winners[i + 1], votesA: [], votesB: [], winnerSlot: null });
   }
-  await batch.commit();
-
   const now = new Date().toISOString();
-  await QP_REF().update({
-    round: nextRound, phaseStartedAt: now, phaseEndsAt: addDaysIso(now, QP_VOTING_ROUND_DAYS), nearEndPosted: false, fullyVotedAt: null,
+  batch.update(QP_REF(),{
+    round: nextRound, roundByes: [], phaseStartedAt: now, phaseEndsAt: addDaysIso(now, QP_VOTING_ROUND_DAYS), nearEndPosted: false, fullyVotedAt: null,
   });
-  await postQuarterly("round_result", { round: data.round, results: results.map((r) => ({ title: r.winner.bookTitle, aTitle: r.slotATitle, bTitle: r.slotBTitle, aVotes: r.aVotes, bVotes: r.bVotes })) });
+  await batch.commit();
+  await postQuarterly("round_result", { round: data.round, results: results.map((r) => ({ title: r.winner.bookTitle, aTitle: r.slotATitle, bTitle: r.slotBTitle, aVotes: r.aVotes, bVotes: r.bVotes })).concat((data.roundByes||[]).map(n=>({title:n.bookTitle,bye:true}))) });
   await postQuarterly("round_start", { round: nextRound, totalRounds: data.totalRounds, matchCount: winners.length / 2 });
   await notifyAllBackend("🗳️ Yeni tur başladı! Oy vermeyi unutma.", "recs");
 }
@@ -1093,8 +1162,8 @@ async function qpFinalizeRound(data) {
 const QP_EARLY_FINISH_MINUTES = 5;
 
 exports.quarterlyPickTick = onSchedule(
-  { schedule: "*/2 * * * *", timeZone: "Europe/Istanbul" },
-  async () => {
+  { schedule: "*/2 * * * *", timeZone: "Europe/Istanbul", timeoutSeconds:300 },
+  async () => withQuarterlyLock(async () => {
     const snap = await QP_REF().get();
     if (!snap.exists) {
       await qpStartNominationPhase(null);
@@ -1110,7 +1179,7 @@ exports.quarterlyPickTick = onSchedule(
       return;
     }
 
-    if (!data.phaseEndsAt) return;
+    if (data.phase==="cancelled" || !data.phaseEndsAt) return;
     const endsAt = new Date(data.phaseEndsAt);
 
     if (!data.nearEndPosted && now >= new Date(endsAt.getTime() - QP_NEAR_END_HOURS * 60 * 60 * 1000)) {
@@ -1134,11 +1203,8 @@ exports.quarterlyPickTick = onSchedule(
     }
 
     if (now >= endsAt) {
-      if (data.phase === "nominating") await qpFinalizeNominating();
-      else if (data.phase === "objecting") await qpFinalizeObjecting(data);
+      if (data.phase === "nominating" || data.phase === "objecting") await qpFinalizeSelectionPhase(data);
       else if (data.phase === "voting") await qpFinalizeRound(data);
     }
-  }
+  })
 );
-
-
