@@ -17,7 +17,7 @@ import { playMarkFx, renderTotalPagesCard } from "./today.js";
 import {
   activeTab, activeUids, addDays, buildWeekHistoryHTML, checkDrawRules, cleanupBadAutoFills,
   cloudFunctions, CLUB_START_DATE, computeWeekStats, currentUid, db, DOW, drawHistory, drawsCache,
-  escapeHtml, fetchDayAnswers, finalizeWeek, fmtShort, forgetDayRecord, fromStr, getMonday, hubPreviews,
+  escapeHtml, fetchDayAnswers, fetchLotteryOptOuts, finalizeWeek, fmtShort, forgetDayRecord, fromStr, getMonday, hubPreviews,
   joinDateStrOf, joinedAtOf, keepOrLoading, loadDraws, LOTTERY_ALGO, markLoaded, markStatus,
   nowLogical, pad, renderTab, resetAndRecomputeAllBadges, runLottery, showCachedOrPlaceholder,
   showToast, stampBtnInFlight, todayAnswers, todayStr, toStr, userChipHtml, usersCache, weekDates
@@ -93,9 +93,16 @@ export async function renderAdminOwnWeek(){
   document.getElementById('aWeekNextBtn').disabled = adminWeekOffset>=0;
   const table = document.getElementById('aOwnWeekGrid');
   showCachedOrPlaceholder(table, window.BH_I18N.template`<div class="empty-state">Yükleniyor…</div>`);
-  const perDate = await Promise.all(dates.map(fetchDayAnswers));
-  const joinDs = joinDateStrOf(currentUid);
-  table.innerHTML = buildWeekHistoryHTML(dates, perDate, joinDs);
+  const uid=currentUid;
+  const [perDate, optedOut] = await Promise.all([Promise.all(dates.map(fetchDayAnswers)), fetchLotteryOptOuts(dates[0])]);
+  if(uid!==currentUid) return;
+  const joinDs = joinDateStrOf(uid);
+  table.innerHTML = buildWeekHistoryHTML(dates, perDate, joinDs, uid, '', optedOut.has(uid));
+  const note = table.parentElement.querySelector('.week-lottery-optout-note') || document.createElement('p');
+  note.className='muted week-lottery-optout-note';
+  note.textContent=optedOut.has(uid)?window.BH_I18N.pick("Bu hafta hediye kurasına dahil değilsin.","You are not participating in this week's gift draw."):'';
+  note.hidden=!optedOut.has(uid);
+  table.after(note);
   markLoaded(table);
 }
 
@@ -145,7 +152,7 @@ export async function renderWeekReportTable(monday, tableId){
   const table = document.getElementById(tableId);
   showCachedOrPlaceholder(table, window.BH_I18N.template`<div class="empty-state">Yükleniyor…</div>`);
   const dates = weekDates(monday);
-  const perDate = await Promise.all(dates.map(fetchDayAnswers));
+  const [perDate, optedOut] = await Promise.all([Promise.all(dates.map(fetchDayAnswers)), fetchLotteryOptOuts(dates[0])]);
   const uids = activeUids();
   if(uids.length===0){ table.innerHTML = window.BH_I18N.template`<div class="empty-state">Henüz üye yok.</div>`; markLoaded(table); return; }
   let rows = uids.map(uid=>{
@@ -158,14 +165,15 @@ export async function renderWeekReportTable(monday, tableId){
       else if(rec && rec.status==='skip') miss++;
     });
     let nameCls = '';
-    if(miss+read>0){
+    if(!optedOut.has(uid) && miss+read>0){
       if(miss>=2) nameCls = 'wh-name-danger';
       else if(miss===1) nameCls = 'wh-name-pas';
       else nameCls = 'wh-name-ok';
     }
-    const strip = buildWeekHistoryHTML(dates, perDate, joinDs, uid, 'small');
+    const strip = buildWeekHistoryHTML(dates, perDate, joinDs, uid, 'small', optedOut.has(uid));
+    const exempt = optedOut.has(uid)?`<small class="muted" style="display:block;">${window.BH_I18N.pick('Kura dışı','Draw exempt')}</small>`:'';
     return `<div class="weekrep-row">
-        <div class="weekrep-name ${nameCls}">${userChipHtml(uid,22)}</div>
+        <div class="weekrep-name ${nameCls}">${userChipHtml(uid,22)}${exempt}</div>
         <div class="weekrep-strip">${strip}</div>
       </div>`;
   }).join('');
@@ -191,7 +199,7 @@ export async function renderEditPastWeekReport(){
 export async function renderAdminDraws(){
   await loadDraws();
   const note = document.getElementById('drawStatusNote');
-  note.textContent = "Tarih seçip 'Kapat / Yeniden Çek' ile o haftanın kurasını çekebilir veya zaten çekilmişse üzerine yazıp yeniden çekebilirsin. Girilmemiş bir hafta seçersen kura boş çıkar.";
+  note.textContent = "Tamamlanmış bir hafta seçip 'Kapat / Yeniden Çek' ile o haftanın kurasını çekebilir veya zaten çekilmişse üzerine yazıp yeniden çekebilirsin.";
   const list = document.getElementById('drawsList');
   if(drawsCache.length===0){ list.innerHTML = window.BH_I18N.template`<div class="empty-state"><span class="big">🎁</span>Henüz tamamlanmış bir hafta yok.</div>`; return; }
   list.innerHTML = drawsCache.slice(0,1).map(d=>{
@@ -221,9 +229,11 @@ export async function renderAdminDraws(){
     btn.addEventListener('click', async ()=>{
       if(!confirm(window.BH_I18N.pick("Bu haftanın kurası yeniden çekilecek ve önceki sonucun üzerine yazılacak. Emin misin?","This week’s draw will be rerun and replace the previous result. Are you sure?"))) return;
       const monday = getMonday(fromStr(btn.dataset.redraw));
-      await finalizeWeek(monday, true);
-      await renderAdminDraws();
-      showToast(window.BH_I18N.pick("Kura yeniden çekildi.","Draw completed again."));
+      try{
+        await finalizeWeek(monday, true);
+        await renderAdminDraws();
+        showToast(window.BH_I18N.pick("Kura yeniden çekildi.","Draw completed again."));
+      }catch(e){ alert(window.BH_I18N.pick("Kura çekilemedi: ","Draw failed: ")+(e.message||e)); }
     });
   });
 }
@@ -240,6 +250,7 @@ export async function renderAdminDraws(){
 function explainDrawResult(draw, stats, winCounts){
   const result = checkDrawRules(draw, stats, winCounts);
   const text = {
+    'opt-out': ()=> window.BH_I18N.pick("Bu haftanın hediye kurasına katılmamayı seçti.","Opted out of this week's gift draw."),
     'no-records': ()=> window.BH_I18N.pick("Bu hafta hiç kaydı yok ya da hafta ortasında katıldı; kuraya girmedi.","No records this week, or joined during the week; not entered in the draw."),
     'cezali': x=> window.BH_I18N.template`Cezalıydı (${x.miss} gün okumadı); hediye veren taraftaydı.`,
     'should-have': ()=> window.BH_I18N.pick("Kurallara göre seçilmesi gerekirdi.","Should have been selected under the rules."),
@@ -262,7 +273,7 @@ async function toggleDrawExplanation(weekStart, scope){
     drawsCache.forEach(d=>{ if(d.weekStart>=weekStart) return; (d.pairs||[]).forEach(p=>{ if(p.receiverUid){ winCounts[p.receiverUid]=(winCounts[p.receiverUid]||0)+1; (winWeeks[p.receiverUid]=winWeeks[p.receiverUid]||[]).push(d.weekStart); } }); });
     const {receiverInfo, skippedNeverWon, violations} = explainDrawResult(draw, stats, winCounts);
     const name = uid=> escapeHtml(usersCache[uid]?.name || window.BH_I18N.pick("Eski üye","Former member"));
-    const group = s=> !s ? window.BH_I18N.pick("artık üye değil","no longer a member") : !(s.marked>0) ? 'kuraya girmedi' : s.miss===0 ? 'tam okuyan' : s.miss===1 ? window.BH_I18N.pick("paslı","pass") : window.BH_I18N.pick("cezalı","penalty");
+    const group = s=> !s ? window.BH_I18N.pick("artık üye değil","no longer a member") : s.lotteryOptOut ? window.BH_I18N.pick("kura dışı","draw exempt") : !(s.marked>0) ? 'kuraya girmedi' : s.miss===0 ? 'tam okuyan' : s.miss===1 ? window.BH_I18N.pick("paslı","pass") : window.BH_I18N.pick("cezalı","penalty");
     const winsText = n=> n ? window.BH_I18N.template`daha önce ${n} kez kazanmıştı` : 'ilk hediyesi';
     let html = window.BH_I18N.template`<p class="muted" style="font-size:12px;">Sıra kuralı: önce tam okuyup hiç kazanmamışlar (en eski üye önce), sonra diğer tam okuyanlar (ağırlıklı kura), sonra hiç kazanmamış paslılar, en son diğer paslılar. Bu açıklama şu anki kayıtlara göre hesaplanır.</p>`;
     html += draw.algo===LOTTERY_ALGO
@@ -278,7 +289,7 @@ async function toggleDrawExplanation(weekStart, scope){
      * Every member's count for the week and the weeks they won, so wrong win records or unexpected groups
      * are easy to spot.
      */
-    const order = st=> st.marked>0 ? (st.miss>=2?2:st.miss) : 3;
+    const order = st=> st.lotteryOptOut ? 4 : st.marked>0 ? (st.miss>=2?2:st.miss) : 3;
     const everyone = [...stats].sort((a,b)=> order(a)-order(b) || (usersCache[a.uid]?.name||'').localeCompare(usersCache[b.uid]?.name||'','tr'));
     html += window.BH_I18N.template`<details style="font-size:13px;margin-top:10px;"><summary><b>Tüm üyelerin bu haftası</b></summary>${everyone.map(st=>{
       const weeks = (winWeeks[st.uid]||[]).map(w=>fmtShort(w)).join(', ');
@@ -464,9 +475,11 @@ export function initAdmin(){
       ? `${fmtShort(wk)} haftası için zaten bir kura var, üzerine yazılıp yeniden çekilecek. Onaylıyor musun?`
       : `${fmtShort(wk)} haftasını kapatıp kura çekmek istediğine emin misin?`;
     if(confirm(msg)){
-      await finalizeWeek(monday, true);
-      await renderAdminDraws();
-      showToast(window.BH_I18N.pick("Kura çekildi.","Draw completed."));
+      try{
+        await finalizeWeek(monday, true);
+        await renderAdminDraws();
+        showToast(window.BH_I18N.pick("Kura çekildi.","Draw completed."));
+      }catch(e){ alert(window.BH_I18N.pick("Kura çekilemedi: ","Draw failed: ")+(e.message||e)); }
     }
   });
   document.getElementById('manualResetBtn').addEventListener('click', ()=>{
