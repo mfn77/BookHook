@@ -4,9 +4,11 @@
  */
 
 import {
-  addDoc, arrayUnion, collection, deleteDoc, doc, getDoc, getDocs, orderBy, query,
+  addDoc, arrayUnion, collection, deleteDoc, doc, getDoc, getDocFromServer, getDocs, orderBy, query,
   runTransaction, setDoc, updateDoc, where
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { httpsCallable } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
+import { QP_MIN_NOMINATIONS, distinctActiveNominations, planQuarterlyBracket, advanceQuarterlyBracket, quarterlyAdminActionAllowed } from "../../functions/shared/quarterly.js";
 import { bookKeyFor } from "./catalog.js";
 import { createPost, createOrBatchPost } from "./feed.js";
 import { attachBookAutocompleteEl } from "./books.js";
@@ -16,12 +18,11 @@ import { notifyUser } from "./notifications.js";
  * not while the modules are loading.
  */
 import {
-  activeUids, avatarHtmlFromProfile, currentUid, db, escapeHtml, materialBookCover,
+  activeUids, avatarHtmlFromProfile, cloudFunctions, currentUid, db, escapeHtml, materialBookCover,
   materialRenderPhase, myProfile, showToast, shuffle, usersCache
 } from "./app.js";
 
 const QP_MAX_NOMINATIONS = 3;
-let qpCache = null;
 export function qpDocRef(){ return doc(db,'quarterlyPick','current'); }
 function qpNomsCol(){ return collection(db,'quarterlyPick','current','nominations'); }
 function qpMatchesCol(round){ return collection(db,'quarterlyPick','current','rounds',String(round),'matches'); }
@@ -58,14 +59,84 @@ export async function renderQuarterlyPickCard(){
    * (really not started) doesn't throw.
    */
   try{ const snap = await getDoc(qpDocRef()); qp = snap.exists() ? snap.data() : null; }catch(e){ return; }
-  qpCache = qp;
   materialRenderPhase(qp);
   if(!qp){ body.innerHTML = window.BH_I18N.template`<p class="muted">Henüz başlamamış, yakında başlayacak.</p>`; return; }
   if(qp.phase==='nominating') return renderQpNominating(body, qp);
   if(qp.phase==='objecting') return renderQpObjecting(body, qp);
   if(qp.phase==='voting') return renderQpVoting(body, qp);
   if(qp.phase==='reading') return renderQpReadingSummary(body, qp);
+  if(qp.phase==='cancelled'){
+    body.innerHTML = `<div class="qp-phase-label">${window.BH_I18N.pick('Okuma dönemi iptal edildi','Reading period cancelled')}</div>
+      <p>${escapeHtml(qp.cancelledTitle||'')}</p><p class="muted">${window.BH_I18N.pick('Yeni kitap önerileri yönetici tarafından başlatılacak.','The administrator will open new nominations.')}</p>`;
+    return;
+  }
   body.innerHTML = window.BH_I18N.template`<p class="muted">Durum bilinmiyor.</p>`;
+}
+// Administration controls are intentionally separate: the restart cannot silently cancel a book.
+let qpAdminBusy=false, qpAdminRevision=0;
+export async function renderQpAdminSettings(){
+  if(!currentUid || myProfile?.role!=='admin' || qpAdminBusy) return;
+  const uid=currentUid, revision=++qpAdminRevision, pick=window.BH_I18N.pick;
+  const host=document.getElementById('settingsAdminOnlyWrap');
+  if(!host) return;
+  let card=document.getElementById('qpAdminControls');
+  if(!card){
+    card=document.createElement('div');
+    card.id='qpAdminControls';card.className='card';
+    card.innerHTML=`<h2>${pick('Ortak Kitap Yönetimi','Shared book management')}</h2>
+      <p id="qpAdminState" class="muted" aria-live="polite"></p>
+      <button id="qpAdminCancel" type="button" class="secondary" style="width:100%;color:var(--cloth-dark);border-color:var(--cloth-dark);margin-bottom:8px;" disabled>${pick('Mevcut ortak kitabı iptal et','Cancel current shared book')}</button>
+      <button id="qpAdminRestart" type="button" class="primary" style="width:100%;" disabled>${pick('Yeni öneri sürecini başlat','Restart nominations')}</button>
+      <p class="muted" style="margin-top:8px;font-size:12px;">${pick('İptal edilen dönem için yeni hediye kurası çekilmez. Daha önceki hediye istekleri ve kişisel kitaplıklar korunur.','No new gift draw is run for a cancelled period. Existing gift requests and personal libraries are preserved.')}</p>`;
+    host.prepend(card);
+  }
+  const status=card.querySelector('#qpAdminState'), cancel=card.querySelector('#qpAdminCancel'), restart=card.querySelector('#qpAdminRestart');
+  const stillCurrent=()=>uid===currentUid && myProfile?.role==='admin' && revision===qpAdminRevision;
+  const buttons=[cancel,restart];
+  buttons.forEach(btn=>{btn.disabled=true;btn.onclick=null;});
+  status.textContent=pick('Durum yükleniyor…','Loading current state…');
+  try{
+    const snap=await getDocFromServer(qpDocRef());
+    if(!stillCurrent()) return;
+    const qp=snap.exists()?snap.data():null;
+    const phase=qp?.phase;
+    if(phase==='reading') status.textContent=pick('Mevcut ortak kitap: ','Current shared book: ')+(qp.winnerTitle||'—');
+    else if(phase==='cancelled') status.textContent=pick('İptal edildi. Yeni öneri sürecini başlatabilirsin.','Cancelled. You can restart nominations.');
+    else status.textContent=pick('Seçim süreci devam ediyor; iptal edilecek bir okuma dönemi yok.','Selection is in progress; there is no reading period to cancel.');
+    const run=async action=>{
+      if(qpAdminBusy || !stillCurrent()) return;
+      const confirmText=action==='cancel'
+        ? pick(`"${qp.winnerTitle||''}" ortak kitap okuma dönemi iptal edilsin mi? Bu dönem için hediye kurası çekilmeyecek. Mevcut hediye istekleri ve kitaplıklar korunacak.`,`Cancel the reading period for "${qp.winnerTitle||''}"? No gift draw will be run for this period. Existing gift requests and libraries will be preserved.`)
+        : pick('Yeni öneriler için iki günlük süre başlatılsın mı? İptal edilen seçimin önerileri ve oyları yeni sürece taşınmayacak.','Open a new two-day nomination period? The cancelled selection’s nominations and votes will not carry over.');
+      if(!confirm(confirmText)) return;
+      qpAdminBusy=true;buttons.forEach(btn=>btn.disabled=true);
+      status.textContent=pick('İşlem yapılıyor…','Applying change…');
+      try{
+        await httpsCallable(cloudFunctions,'adminQuarterlyBook',{timeout:300000})({action,cycleNumber:qp.cycleNumber});
+        if(stillCurrent()) showToast(action==='cancel'?pick('Ortak kitap iptal edildi.','Shared book cancelled.'):pick('Yeni öneri süreci başladı.','New nominations are open.'));
+      }catch(err){
+        if(stillCurrent()) alert(pick('İşlem doğrulanamadı; güncel durum yeniden alınacak: ','Operation could not be confirmed; refreshing the current state: ')+(err.message||err));
+      }finally{
+        qpAdminBusy=false;
+        if(uid===currentUid && myProfile?.role==='admin') renderQpAdminSettings();
+      }
+    };
+    cancel.disabled=!quarterlyAdminActionAllowed('cancel',phase);
+    restart.disabled=!quarterlyAdminActionAllowed('restart',phase);
+    cancel.onclick=()=>run('cancel');
+    restart.onclick=()=>run('restart');
+  }catch(err){
+    if(stillCurrent()) status.textContent=pick('Ortak kitap durumu yüklenemedi. Yönetim sayfasını tekrar aç.','Could not load the shared-book state. Reopen Administration.');
+  }
+}
+function qpMinimumNote(noms,reopened=false){
+  const count=distinctActiveNominations(noms).length;
+  return `<p class="muted">${window.BH_I18N.pick(`Oylama için en az ${QP_MIN_NOMINATIONS} farklı kitap gerekli. Geçerli öneri: ${count}.`,`Voting requires at least ${QP_MIN_NOMINATIONS} different books. Eligible nominations: ${count}.`)}</p>
+    ${reopened?`<p class="muted">${window.BH_I18N.pick('Yetersiz öneri nedeniyle yeni öneri süresi açıldı; geçerli öneriler korundu.','Nominations reopened because too few books were eligible; valid nominations were kept.')}</p>`:''}`;
+}
+function qpByeNote(qp){
+  if(!qp.roundByes?.length) return '';
+  return `<p class="muted">${window.BH_I18N.pick('Bu turda eşleşmeden bir üst tura geçenler:','Advancing without a match this round:')} ${qp.roundByes.map(n=>escapeHtml(n.bookTitle)).join(', ')}</p>`;
 }
 let qpNomCache = {};
 function qpNomRowHtml(n, extraHtml){
@@ -176,6 +247,7 @@ async function renderQpNominating(body, qp){
   body.innerHTML = window.BH_I18N.template`
     <div class="qp-phase-label">Öneri Toplama</div>
     <div class="qp-deadline">⏳ ${qpFmtRemaining(qp.phaseEndsAt)}</div>
+    ${qpMinimumNote(noms,qp.reopenedForMinimum)}
     <div class="qp-nom-list">${rows || window.BH_I18N.pick("<p class=\"muted\">Henüz öneri yok, ilk öneriyi sen yap!</p>","<p class=\"muted\">No recommendations yet. Be the first!</p>")}</div>
     <p class="muted" style="font-size:12px; margin-bottom:8px;">Hakkın: ${myCount}/${QP_MAX_NOMINATIONS} kullanıldı.</p>
     ${myCount<QP_MAX_NOMINATIONS ? window.BH_I18N.template`
@@ -219,7 +291,7 @@ async function renderQpNominating(body, qp){
       wrap.style.display = wrap.style.display==='none' ? 'block' : 'none';
     });
     qpWireNominationForm('qpNom', async ({title,author,cover,note})=>{
-      await submitQuarterlyNomination(title, author, cover, note, null);
+      await submitQuarterlyNomination(title, author, cover, note, null, qp.cycleNumber);
       showToast(window.BH_I18N.pick("Öneri gönderildi!","Recommendation sent!"));
       renderQuarterlyPickCard();
     });
@@ -243,12 +315,13 @@ async function renderQpObjecting(body, qp){
   body.innerHTML = window.BH_I18N.template`
     <div class="qp-phase-label">İtiraz Süresi</div>
     <div class="qp-deadline">⏳ ${qpFmtRemaining(qp.phaseEndsAt)}</div>
+    ${qpMinimumNote(noms)}
     <p class="muted" style="font-size:12px; margin-bottom:8px;">Bir kitabı yakın zamanda okuduysan itiraz edebilirsin — düşen kitabın yerine öneren kişi ya da hakkı dolmayan biri (kim önce davranırsa) yeni bir öneri yapabilir.</p>
     <div class="qp-nom-list">${rows}</div>
   `;
   qpWireNomRowClicks(body);
   body.querySelectorAll('[data-qp-object]').forEach(btn=>{
-    btn.addEventListener('click', (e)=>{ e.stopPropagation(); objectToQuarterlyNomination(btn.dataset.qpObject, btn.dataset.qpTitle); });
+    btn.addEventListener('click', (e)=>{ e.stopPropagation(); objectToQuarterlyNomination(btn.dataset.qpObject, btn.dataset.qpTitle, qp.cycleNumber); });
   });
   body.querySelectorAll('[data-fill-slot]').forEach(btn=>{
     btn.addEventListener('click', (e)=>{
@@ -259,7 +332,7 @@ async function renderQpObjecting(body, qp){
       row.style.display = 'block';
       qpExpandRowToForm(row, qpNominationFormHtml('qpFill_'+slotId, window.BH_I18N.pick("Öner","Recommend")));
       qpWireNominationForm('qpFill_'+slotId, async ({title,author,cover,note})=>{
-        await submitQuarterlyNomination(title, author, cover, note, slotId);
+        await submitQuarterlyNomination(title, author, cover, note, slotId, qp.cycleNumber);
         showToast(window.BH_I18N.pick("Öneri gönderildi!","Recommendation sent!"));
         renderQuarterlyPickCard();
       });
@@ -286,6 +359,7 @@ async function renderQpVoting(body, qp){
   body.innerHTML = `
     <div class="qp-phase-label">${roundLabel} — Oylama</div>
     <div class="qp-deadline">⏳ ${qpFmtRemaining(qp.phaseEndsAt)}</div>
+    ${qpByeNote(qp)}
     ${qp.fullyVotedAt ? window.BH_I18N.template`<p class="muted" style="font-size:12px; color:var(--gold); margin-bottom:8px;">✓ Herkes oy kullandı — kimse oyunu değiştirmezse bu tur birkaç dakika içinde erken bitecek.</p>` : ''}
     ${rows}
   `;
@@ -309,7 +383,7 @@ async function renderQpVoting(body, qp){
       }
       countA.textContent = `${nA} oy`;
       countB.textContent = `${nB} oy`;
-      voteQuarterlyMatch(qp.round, card.dataset.qpVote, clickedSlot);
+      voteQuarterlyMatch(qp.round, card.dataset.qpVote, clickedSlot, qp.cycleNumber);
     });
   });
 }
@@ -325,14 +399,15 @@ function qpWinnerBigCardHtml(cover, title, author){
 }
 function renderQpReadingSummary(body, qp){
   body.innerHTML = '<div id="materialCommonReading"></div>';
-  renderQpBookInBugun('materialCommonReading');
+  renderQpBookInBugun('materialCommonReading',qp);
 }
-export async function renderQpBookInBugun(containerId){
+export async function renderQpBookInBugun(containerId,knownState=null){
   const el = document.getElementById(containerId);
   if(!el) return;
-  let qp = qpCache;
-  if(!qp){ try{ const snap = await getDoc(qpDocRef()); if(snap.exists()) qp = snap.data(); }catch(e){} }
+  let qp = knownState;
+  if(!qp){ try{ const snap = await getDoc(qpDocRef()); if(snap.exists()) qp = snap.data(); }catch(e){return;} }
   if(!qp || qp.phase!=='reading'){
+    if(qp?.phase==='cancelled'){ el.innerHTML=`<h2>${window.BH_I18N.pick("Ortak Kitap","Shared book")}</h2><p class="muted">${window.BH_I18N.pick("Okuma dönemi iptal edildi. Yeni öneriler bekleniyor.","Reading period cancelled. Waiting for nominations.")}</p>`; return; }
     el.innerHTML = window.BH_I18N.template`
       <h2>📚 Ortak Kitap</h2>
       <p class="muted" style="text-align:center; font-size:13px;">Seçim Aşamasında</p>
@@ -517,7 +592,7 @@ async function renderQpDiscussion(wrapId, qp){
     }catch(err){ alert(window.BH_I18N.pick("Gönderilemedi: ","Could not send: ")+(err.message||err)); input.disabled = false; }
   });
 }
-async function submitQuarterlyNomination(bookTitle, bookAuthor, bookCover, note, replacesNomId){
+async function submitQuarterlyNomination(bookTitle, bookAuthor, bookCover, note, replacesNomId, cycleNumber){
   const nomsCol = qpNomsCol();
   const mySnap = await getDocs(query(nomsCol, where('uid','==',currentUid)));
   let myCount = 0;
@@ -526,6 +601,7 @@ async function submitQuarterlyNomination(bookTitle, bookAuthor, bookCover, note,
     const qpSnap = await tx.get(qpDocRef());
     if(!qpSnap.exists()) throw new Error(window.BH_I18N.pick("Seçim süreci bulunamadı.","Selection process not found."));
     const qp = qpSnap.data();
+    if(qp.cycleNumber!==cycleNumber) throw new Error(window.BH_I18N.pick('Seçim süreci değişti. Yeniden aç.','The selection changed. Reopen it.'));
     if(replacesNomId){
       if(qp.phase!=='objecting') throw new Error(window.BH_I18N.pick("İtiraz süresi bitmiş.","The objection period has ended."));
       const origRef = doc(db,'quarterlyPick','current','nominations',replacesNomId);
@@ -547,12 +623,14 @@ async function submitQuarterlyNomination(bookTitle, bookAuthor, bookCover, note,
   });
   createPost('quarterly_pick', { subtype:'nomination_made', bookTitle, bookAuthor: bookAuthor||'', bookCover: bookCover||'' }, currentUid, myProfile.name);
 }
-async function objectToQuarterlyNomination(nomId, bookTitle){
+async function objectToQuarterlyNomination(nomId, bookTitle, cycleNumber){
   if(!confirm(`"${bookTitle}" kitabını yakın zamanda okuduğunu belirtip öneriden düşürmek istediğine emin misin?`)) return;
   const nomRef = doc(db,'quarterlyPick','current','nominations',nomId);
   let nominatorUid = null;
   try{
     await runTransaction(db, async (tx)=>{
+      const phase=await tx.get(qpDocRef());
+      if(!phase.exists() || phase.data().cycleNumber!==cycleNumber || phase.data().phase!=='objecting') throw new Error(window.BH_I18N.pick('İtiraz süresi değişti.','The objection period changed.'));
       const snap = await tx.get(nomRef);
       if(!snap.exists()) throw new Error(window.BH_I18N.pick("Öneri bulunamadı.","Recommendation not found."));
       const data = snap.data();
@@ -590,10 +668,12 @@ async function notifyQpObjectionEligible(nominatorUid, bookTitle){
     });
   }catch(e){ /* a failed notification is not an error for the caller */ }
 }
-async function voteQuarterlyMatch(round, matchId, slot){
+async function voteQuarterlyMatch(round, matchId, slot, cycleNumber){
   const matchRef = doc(db,'quarterlyPick','current','rounds',String(round),'matches',matchId);
   try{
     await runTransaction(db, async (tx)=>{
+      const phase=await tx.get(qpDocRef());
+      if(!phase.exists() || phase.data().cycleNumber!==cycleNumber || phase.data().phase!=='voting' || phase.data().round!==round) throw new Error(window.BH_I18N.pick('Oylama turu değişti.','The voting round changed.'));
       const snap = await tx.get(matchRef);
       if(!snap.exists()) return;
       const m = snap.data();
@@ -642,12 +722,6 @@ async function qpCheckRoundFullyVoted(round){
 function qpTestDocRef(){ return doc(db,'quarterlyPickTest','current'); }
 function qpTestNomsCol(){ return collection(db,'quarterlyPickTest','current','nominations'); }
 function qpTestMatchesCol(round){ return collection(db,'quarterlyPickTest','current','rounds',String(round),'matches'); }
-function qpTestBracketSizeFor(n){
-  if(n<2) return n;
-  let size=2;
-  while(size*2<=n) size*=2;
-  return size;
-}
 export async function renderQpTestTab(){
   await renderQpTestCard();
   const resetBtn = document.getElementById('qpTestResetBtn');
@@ -695,6 +769,7 @@ async function renderQpTestNominating(body, qp){
   }).join('');
   body.innerHTML = window.BH_I18N.template`
     <div class="qp-phase-label">Öneri Toplama (deneme — sınırsız hak)</div>
+    ${qpMinimumNote(noms,qp.reopenedForMinimum)}
     <div class="qp-nom-list">${rows || window.BH_I18N.pick("<p class=\"muted\">Henüz öneri yok.</p>","<p class=\"muted\">No recommendations yet.</p>")}</div>
     <button type="button" class="secondary tiny" id="qpTestNomAddBtn">+ Kitap Öner</button>
     <div id="qpTestNomFormWrap" style="display:none; margin-top:12px;">${qpNominationFormHtml('qpTestNom',window.BH_I18N.pick("Öner","Recommend"))}</div>
@@ -751,6 +826,7 @@ async function renderQpTestObjecting(body, qp){
   }).join('');
   body.innerHTML = window.BH_I18N.template`
     <div class="qp-phase-label">İtiraz Süresi (deneme — süre yok)</div>
+    ${qpMinimumNote(noms)}
     <div class="qp-nom-list">${rows}</div>
     ${qpTestAdvanceBtnHtml(window.BH_I18N.pick("Turnuvayı Başlat →","Start tournament →"))}
   `;
@@ -798,6 +874,7 @@ async function renderQpTestVoting(body, qp){
   </div></div>`).join('');
   body.innerHTML = `
     <div class="qp-phase-label">${roundLabel} — Oylama (deneme)</div>
+    ${qpByeNote(qp)}
     ${rows}
     ${qpTestAdvanceBtnHtml(qp.round>=qp.totalRounds ? window.BH_I18N.pick("Sonucu Kesinleştir →","Confirm result →") : window.BH_I18N.pick("Sonraki Tura Geç →","Next round →"))}
   `;
@@ -852,35 +929,20 @@ async function qpTestAdvancePhase(){
   const snap = await getDoc(qpTestDocRef());
   if(!snap.exists()) return;
   const qp = snap.data();
-  if(qp.phase==='nominating'){
-    await updateDoc(qpTestDocRef(), { phase:'objecting', phaseStartedAt:new Date().toISOString() });
-  } else if(qp.phase==='objecting'){
-    const nomSnap = await getDocs(query(qpTestNomsCol(), where('status','==','active')));
-    const activeNoms = []; nomSnap.forEach(d=> activeNoms.push({id:d.id, ...d.data()}));
-    const bracketSize = qpTestBracketSizeFor(activeNoms.length);
-    if(bracketSize<2){
-      if(activeNoms.length===1){
-        const only = activeNoms[0];
-        await updateDoc(qpTestDocRef(), { phase:'reading', winnerTitle:only.bookTitle, winnerAuthor:only.bookAuthor||'', winnerCover:only.bookCover||'', winnerNominatedByName:only.name||'' });
-      } else {
-        alert(window.BH_I18N.pick("Turnuva başlatmak için en az 2 aktif öneri gerekli.","At least 2 active nominations are needed to start a tournament."));
-        return;
-      }
-    } else {
-      const chosen = shuffle(activeNoms).slice(0, bracketSize);
-      const bracketOrder = shuffle(chosen);
-      const totalRounds = Math.log2(bracketSize);
-      const ops = [];
-      for(let i=0;i<bracketOrder.length;i+=2){
-        const a=bracketOrder[i], b=bracketOrder[i+1];
-        ops.push(setDoc(doc(qpTestMatchesCol(1), `m${i/2}`), {
-          slotA:{uid:a.uid,name:a.name,bookTitle:a.bookTitle,bookAuthor:a.bookAuthor||'',bookCover:a.bookCover||''},
-          slotB:{uid:b.uid,name:b.name,bookTitle:b.bookTitle,bookAuthor:b.bookAuthor||'',bookCover:b.bookCover||''},
-          votesA:[], votesB:[], winnerSlot:null,
-        }));
-      }
-      await Promise.all(ops);
-      await updateDoc(qpTestDocRef(), { phase:'voting', round:1, totalRounds, bracketSize });
+  if(qp.phase==='nominating' || qp.phase==='objecting'){
+    const all=await getDocs(qpTestNomsCol());
+    const active=distinctActiveNominations(all.docs.map(d=>({id:d.id,...d.data()})));
+    if(active.length<QP_MIN_NOMINATIONS){
+      await Promise.all(all.docs.filter(d=>d.data().status!=='active').map(d=>deleteDoc(d.ref)));
+      await updateDoc(qpTestDocRef(),{phase:'nominating',reopenedForMinimum:true,phaseStartedAt:new Date().toISOString()});
+      showToast(window.BH_I18N.pick('En az 3 farklı öneri gerekli; öneri süreci yeniden açıldı.','At least 3 distinct nominations are required; nominations reopened.'));
+    }else if(qp.phase==='nominating'){
+      await updateDoc(qpTestDocRef(),{phase:'objecting',phaseStartedAt:new Date().toISOString()});
+    }else{
+      const plan=planQuarterlyBracket(shuffle(active));
+      const slot=n=>({uid:n.uid,name:n.name,bookTitle:n.bookTitle,bookAuthor:n.bookAuthor||'',bookCover:n.bookCover||''});
+      await Promise.all(plan.matches.map(([a,b],i)=>setDoc(doc(qpTestMatchesCol(1),`m${i}`),{slotA:slot(a),slotB:slot(b),votesA:[],votesB:[],winnerSlot:null})));
+      await updateDoc(qpTestDocRef(),{phase:'voting',round:1,totalRounds:plan.totalRounds,bracketSize:plan.bracketSize,roundByes:plan.byes.map(slot)});
     }
   } else if(qp.phase==='voting'){
     const matchesSnap = await getDocs(qpTestMatchesCol(qp.round));
@@ -897,12 +959,13 @@ async function qpTestAdvancePhase(){
       await updateDoc(qpTestDocRef(), { phase:'reading', winnerTitle:winner.bookTitle, winnerAuthor:winner.bookAuthor||'', winnerCover:winner.bookCover||'', winnerNominatedByName:winner.name||'' });
     } else {
       const nextRound = qp.round+1;
+      const winners=advanceQuarterlyBracket(results,qp.roundByes||[]);
       const ops = [];
-      for(let i=0;i<results.length;i+=2){
-        ops.push(setDoc(doc(qpTestMatchesCol(nextRound), `m${i/2}`), { slotA:results[i], slotB:results[i+1], votesA:[], votesB:[], winnerSlot:null }));
+      for(let i=0;i<winners.length;i+=2){
+        ops.push(setDoc(doc(qpTestMatchesCol(nextRound), `m${i/2}`), { slotA:winners[i], slotB:winners[i+1], votesA:[], votesB:[], winnerSlot:null }));
       }
       await Promise.all(ops);
-      await updateDoc(qpTestDocRef(), { round:nextRound });
+      await updateDoc(qpTestDocRef(), { round:nextRound,roundByes:[] });
     }
   } else if(qp.phase==='reading'){
     await qpTestReset();

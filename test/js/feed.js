@@ -298,7 +298,7 @@ function timeAgoLabel(iso){
  */
 function automaticPostTitleEn(p){
  const titles={read:'✓ Read today',skip:'😴 Missed reading',badge_gained:'🏅 Badge earned',badge_lost:'💔 Badge lost',gift_won:'🎁 Book gift won',gift_requested:'📮 Gift request',gift_completed:'🎉 Gift received',new_member:'👋 New member',book_review:'⭐ Book rated',book_review_batch:'⭐ Book ratings',book_added:'📖 Added to library',book_added_batch:'📖 Added to library',record_dethrone:'👑 New record',no_lottery:'🍀 No draw needed',rec_personal:'💡 Book recommendation',rec_group:'💡 Club recommendation'};
- const quarterly={nominations_open:'📚 Nominations open',nominations_near_end:'⏰ Nominations closing',objecting_open:'🔎 Objections open',objecting_near_end:'⏰ Objections closing',objection_made:'🙅 Objection submitted',nomination_made:'📖 New nomination',round_start:'🗳️ Voting round started',round_near_end:'⏰ Voting closing',round_result:'📊 Round results',final_winner:'🏆 Shared book selected',gift_lottery_drawn:'🎁 Gift draw completed',gift_lottery_applied:'🎁 Shared book gifts confirmed',discussion_opened:'💬 Discussion opened'};
+ const quarterly={nominations_open:'📚 Nominations open',nominations_reopened:'📚 Nominations reopened',book_cancelled:'📚 Shared book cancelled',nominations_near_end:'⏰ Nominations closing',objecting_open:'🔎 Objections open',objecting_near_end:'⏰ Objections closing',objection_made:'🙅 Objection submitted',nomination_made:'📖 New nomination',round_start:'🗳️ Voting round started',round_near_end:'⏰ Voting closing',round_result:'📊 Round results',final_winner:'🏆 Shared book selected',gift_lottery_drawn:'🎁 Gift draw completed',gift_lottery_applied:'🎁 Shared book gifts confirmed',discussion_opened:'💬 Discussion opened'};
  return p.type==='quarterly_pick'?(quarterly[p.subtype]||'📚 Shared book'):(titles[p.type]??null);
 }
 function automaticPostBodyEn(p){
@@ -328,6 +328,8 @@ function automaticPostBodyEn(p){
   case 'quarterly_pick':{
    switch(p.subtype){
     case 'nominations_open':return `📚 Nominations for the next shared book are open! Nominate up to 3 books over ${quantity(p.days||2,'day','days')} in the shared book selection section.`;
+    case 'nominations_reopened':return '📚 Fewer than 3 distinct books were eligible. A new two-day nomination period has opened; existing valid nominations are kept.';
+    case 'book_cancelled':return `The reading period for <b>${book}</b> was cancelled by an administrator. New nominations will open separately.`;
     case 'nominations_near_end':return '⏰ Only 2 hours left to nominate a shared book. Add your nomination now!';
     case 'objecting_open':return '🔎 The 1-day objection period has started. If you have recently read a nominated book, submit an objection in the shared book selection section.';
     case 'objecting_near_end':return '⏰ The objection period ends in 2 hours.';
@@ -376,6 +378,8 @@ function postTitleFor(p){
   if(p.type==='quarterly_pick'){
     const QT = {
       nominations_open: '📚 Öneriler Başladı',
+      nominations_reopened: '📚 Öneri Süresi Yenilendi',
+      book_cancelled: '📚 Ortak Kitap İptal Edildi',
       nominations_near_end: '⏰ Öneri Süresi Bitiyor',
       objecting_open: '🔎 İtiraz Süresi Başladı',
       objecting_near_end: '⏰ İtiraz Süresi Bitiyor',
@@ -438,6 +442,8 @@ function postBodyHtml(p, expanded){
     case 'quarterly_pick': {
       const sub = p.subtype;
       if(sub==='nominations_open') return `📚 Yeni ortak kitap önerileri başladı! ${p.days||2} gün içinde en fazla 3 kitap önerebilirsin. "Kulüp → Ortak kitap" bölümünden katılabilirsin.`;
+      if(sub==='nominations_reopened') return '📚 3 farklı geçerli öneriye ulaşılamadı. Mevcut geçerli öneriler korunarak iki günlük yeni öneri süresi başladı.';
+      if(sub==='book_cancelled') return `<b>"${escapeHtml(p.bookTitle||'')}"</b> okuma dönemi yönetici tarafından iptal edildi. Yeni öneri süreci ayrıca başlatılacak.`;
       if(sub==='nominations_near_end') return `⏰ Ortak kitap önerileri için son 2 saat! Önerecek kitabın varsa şimdi ekle.`;
       if(sub==='objecting_open') return `🔎 1 günlük itiraz süresi başladı — bir kitabı yakın zamanda okuduysan "Kulüp → Ortak kitap" bölümünden itiraz edebilirsin.`;
       if(sub==='objecting_near_end') return `⏰ İtiraz süresi bitmek üzere (2 saat kaldı).`;
