@@ -53,7 +53,7 @@ import {
   deleteReadPostsRetroactively, migrateBatchPostsRetroactively, resetTimelineView
 } from "./feed.js";
 import {
-  renderQuarterlyPickCard, renderQpBookInBugun, renderQpTestTab, qpDocRef
+  renderQuarterlyPickCard, renderQpBookInBugun, renderQpTestTab, qpDocRef, renderQpAdminSettings
 } from "./quarterly.js";
 import { renderGiftsTab, renderGiftBooksGrid } from "./gifts.js";
 import { initRecs, renderRecsTab, renderAiRecCard } from "./recs.js";
@@ -200,7 +200,7 @@ export let usersCache = {};
 export let todayAnswers = {};
 export let drawsCache = [];
 export let activeTab = null;
-let unsubUsers = null, unsubToday = null;
+let unsubUsers = null, unsubToday = null, unsubQuarterly = null;
 let subscribedTodayKey = null;
 
 export function activeUids(){ return Object.keys(usersCache).filter(uid=>!usersCache[uid].banned && !usersCache[uid].deleted); }
@@ -2158,6 +2158,7 @@ async function renderSettingsTab(){
   const adminWrap = document.getElementById('settingsAdminOnlyWrap');
   adminWrap.style.display = myProfile.role==='admin' ? 'block' : 'none';
   if(myProfile.role==='admin'){
+    if(activeTab==='admin') renderQpAdminSettings();
     const btn = document.getElementById('settingsSeedCoversBtn');
     if(btn) btn.onclick = seedDiscoverCovers;
     const migrateBtn = document.getElementById('settingsMigrateBatchBtn');
@@ -2775,7 +2776,7 @@ async function materialRenderClub(){
  try{
   const snap=await getDoc(qpDocRef());const qp=snap.exists()?snap.data():null;
   document.getElementById('clubBookTitle').textContent=qp&&qp.winnerTitle||window.BH_I18N.pick("Sıradaki kitabımızı seçelim","Let’s choose our next book");
-  const labels={nominating:window.BH_I18N.pick("Öneri toplama","Collecting nominations"),objecting:window.BH_I18N.pick("İtiraz süresi","Objection period"),voting:'Oylama',reading:window.BH_I18N.pick("Okuma dönemi","Reading period")};
+  const labels={cancelled:window.BH_I18N.pick('İptal edildi · Yeni seçim bekleniyor','Cancelled · Waiting for a new selection'),nominating:window.BH_I18N.pick("Öneri toplama","Collecting nominations"),objecting:window.BH_I18N.pick("İtiraz süresi","Objection period"),voting:'Oylama',reading:window.BH_I18N.pick("Okuma dönemi","Reading period")};
   document.getElementById('clubBookMeta').textContent=qp?labels[qp.phase]||window.BH_I18N.pick("Ortak kitap","Shared book"):window.BH_I18N.pick("Birlikte seç, birlikte oku","Choose together, read together");
  }catch(e){document.getElementById('clubBookMeta').textContent=window.BH_I18N.pick("Ortak kitap seçimine git","Go to shared book selection");}
 }
@@ -3088,6 +3089,7 @@ const appBackNavigation=(()=>{
 
 onAuthStateChanged(auth, async (user)=>{
   if(unsubUsers){ unsubUsers(); unsubUsers=null; }
+  if(unsubQuarterly){ unsubQuarterly(); unsubQuarterly=null; }
   if(unsubToday){ unsubToday(); unsubToday=null; subscribedTodayKey=null; }
   unsubscribeNotifs();
   pastDayRecords.clear(); primedPastDays.clear();
@@ -3164,6 +3166,9 @@ onAuthStateChanged(auth, async (user)=>{
   appRoot.style.display='block';
   renderHeader();
   buildNav();
+  unsubQuarterly=onSnapshot(qpDocRef(),()=>{
+    if(['quarterly','club','today','msurvey','admin'].includes(activeTab)) renderTab(activeTab);
+  },()=>{});
 
   // Opened from a notification (?tab=...&post=...&notif=...): go to that tab/post and clean up the URL.
   const notifUrlParams = new URLSearchParams(location.search);
