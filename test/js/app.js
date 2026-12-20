@@ -11,7 +11,7 @@ import {
   GoogleAuthProvider, signInWithPopup, deleteUser, reauthenticateWithPopup
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-  getFirestore, doc, setDoc, getDoc, getDocs, deleteDoc, updateDoc, addDoc,
+  getFirestore, doc, setDoc, getDoc, getDocs, getDocsFromServer, deleteDoc, updateDoc, addDoc,
   collection, onSnapshot, query, orderBy, limit, startAfter, where, runTransaction, arrayUnion, arrayRemove
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import {
@@ -22,7 +22,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
 // Weekly gift draw rules, shared with the server (functions/shared/lottery.js).
 import {
-  LOTTERY_ALGO, runLottery, drawHistory, checkDrawRules
+  LOTTERY_ALGO, runLottery, drawHistory, checkDrawRules, lotteryWeekStart
 } from "../../functions/shared/lottery.js";
 export { LOTTERY_ALGO, runLottery, drawHistory, checkDrawRules }; // re-exported for admin.js
 // Reading streak and badge rules, shared with the server (functions/shared/streak.js).
@@ -1299,16 +1299,24 @@ export async function markStatus(uid, status, pages=null){
     await setDoc(ref, { status, name: usersCache[uid]?.name || '', updatedAt: new Date().toISOString(), ...(status==='read'&&Number.isSafeInteger(pages)&&pages>=15?{pages}:{}) });
   }
 }
-export async function computeWeekStats(monday){
+// Unlike reading records, participation is specific to the week's Monday.
+export async function fetchLotteryOptOuts(weekStart, requireServer=false){
+  const q = query(collection(db,'weeklyLotteryOptOuts'), where('weeks','array-contains',weekStart));
+  const snap = await (requireServer ? getDocsFromServer(q) : getDocs(q));
+  return new Set(snap.docs.map(d=>d.id));
+}
+export async function computeWeekStats(monday, requireServer=false){
   const dates = weekDates(monday);
   const weekMondayStr = dates[0];
   const weekSundayStr = dates[6];
-  const perDate = await Promise.all(dates.map(fetchDayAnswers));
+  const [perDate, optedOut] = await Promise.all([
+    Promise.all(dates.map(fetchDayAnswers)), fetchLotteryOptOuts(weekMondayStr, requireServer)
+  ]);
   return activeUids().map(uid=>{
     const joinDs = joinDateStrOf(uid);
     // Members who join after Monday enter the draw from the following week.
     if(joinDs && joinDs > weekMondayStr && joinDs <= weekSundayStr){
-      return {uid, name: usersCache[uid]?.name || '?', miss:0, read:0, marked:0, joinDate: joinDs||'', joinedAt: joinedAtOf(uid)};
+      return {uid, name: usersCache[uid]?.name || '?', miss:0, read:0, marked:0, joinDate: joinDs||'', joinedAt: joinedAtOf(uid), lotteryOptOut:optedOut.has(uid)};
     }
     // A closed day with no record counts as missed, even if the automatic fill has not run yet.
     const today = todayStr();
@@ -1318,7 +1326,7 @@ export async function computeWeekStats(monday){
       if(rec){ if(rec.status==='skip') miss++; else if(rec.status==='read') read++; }
       else if(ds<today && ds>=CLUB_START_DATE && !(joinDs && ds<joinDs)){ miss++; autoMiss++; }
     });
-    return {uid, name: usersCache[uid]?.name || '?', miss, read, marked: miss+read, joinDate: joinDs||'', joinedAt: joinedAtOf(uid), autoMiss};
+    return {uid, name: usersCache[uid]?.name || '?', miss, read, marked: miss+read, joinDate: joinDs||'', joinedAt: joinedAtOf(uid), autoMiss, lotteryOptOut:optedOut.has(uid)};
   });
 }
 /*
@@ -1427,6 +1435,7 @@ export async function resetAndRecomputeAllBadges(){
 }
 export async function finalizeWeek(monday, force){
   const wk = toStr(monday);
+  if(wk>=lotteryWeekStart()) throw new Error(window.BH_I18N.pick("Kura yalnızca tamamlanmış haftalar için çekilebilir.","A draw can only be run for a completed week."));
   const ref = doc(db,'draws',wk);
   if(!force){
     const existing = await getDoc(ref);
@@ -1436,9 +1445,9 @@ export async function finalizeWeek(monday, force){
   const allDrawsSnap = await getDocs(collection(db,'draws'));
   const {winCounts, totalGiftsGivenSoFar, previousWinners} = drawHistory(
     allDrawsSnap.docs.map(d=>({id:d.id, pairs:d.data().pairs})), wk, toStr(addDays(monday,-7)));
-  const stats = await computeWeekStats(monday);
+  const stats = await computeWeekStats(monday, true);
   const {giverCount, safeCount, pairs} = runLottery(stats, previousWinners, winCounts, totalGiftsGivenSoFar);
-  const data = { weekStart:wk, weekEnd: toStr(addDays(monday,6)), giverCount, safeCount, pairs, generatedAt: new Date().toISOString(), algo: LOTTERY_ALGO };
+  const data = { weekStart:wk, weekEnd: toStr(addDays(monday,6)), giverCount, safeCount, pairs, optedOutUids:stats.filter(s=>s.lotteryOptOut).map(s=>s.uid), generatedAt: new Date().toISOString(), algo: LOTTERY_ALGO };
   let didWrite = false;
   await runTransaction(db, async (tx)=>{
     const snap = await tx.get(ref);
@@ -1668,7 +1677,7 @@ function earTagCrestSvg(uid, baseColor){
   <path d="m 63 10 c -11.597656 0 -21 9.402344 -21 21 s 9.402344 21 21 21 s 21 -9.402344 21 -21 s -9.402344 -21 -21 -21 z m 0 7.738281 c 7.324219 0 13.261719 5.9375 13.261719 13.261719 s -5.9375 13.261719 -13.261719 13.261719 s -13.261719 -5.9375 -13.261719 -13.261719 s 5.9375 -13.261719 13.261719 -13.261719 z m 0 0" fill="${light}"/>
 </svg>`;
 }
-export function buildWeekHistoryHTML(dates, perDate, joinDs, uid, extraColClass){
+export function buildWeekHistoryHTML(dates, perDate, joinDs, uid, extraColClass, lotteryOptOut=false){
   uid = uid || currentUid;
   extraColClass = extraColClass ? ' '+extraColClass : '';
   let passUsed = false;
@@ -1682,7 +1691,8 @@ export function buildWeekHistoryHTML(dates, perDate, joinDs, uid, extraColClass)
       const rec = perDate[i][uid];
       if(rec && rec.status==='read'){ cls='wh-read'; icon='✓'; title='Okudu'; }
       else if(rec && rec.status==='skip'){
-        if(!passUsed){ passUsed = true; cls='wh-pas'; icon='–'; title = rec.auto?window.BH_I18N.pick("Otomatik okumadı (haftalık pas hakkı)","Automatically marked unread (weekly pass)"):window.BH_I18N.pick("Okumadı (haftalık pas hakkı)","Didn’t read (weekly pass)"); }
+        if(lotteryOptOut){ cls='wh-penalty'; icon='✕'; title = rec.auto?window.BH_I18N.pick("Otomatik okumadı (kura dışı)","Automatically marked unread (draw exempt)"):window.BH_I18N.pick("Okumadı (kura dışı)","Didn’t read (draw exempt)"); }
+        else if(!passUsed){ passUsed = true; cls='wh-pas'; icon='–'; title = rec.auto?window.BH_I18N.pick("Otomatik okumadı (haftalık pas hakkı)","Automatically marked unread (weekly pass)"):window.BH_I18N.pick("Okumadı (haftalık pas hakkı)","Didn’t read (weekly pass)"); }
         else { cls='wh-penalty'; icon='✕'; title = rec.auto?window.BH_I18N.pick("Otomatik okumadı (ceza)","Automatically marked unread (penalty)"):window.BH_I18N.pick("Okumadı (ceza)","Didn’t read (penalty)"); }
       }
     }
@@ -1709,9 +1719,16 @@ async function renderMemberOwnWeek(){
   document.getElementById('mWeekNextBtn').disabled = memberWeekOffset>=0;
   const table = document.getElementById('mOwnWeekGrid');
   showCachedOrPlaceholder(table, window.BH_I18N.template`<div class="empty-state">Yükleniyor…</div>`);
-  const perDate = await Promise.all(dates.map(fetchDayAnswers));
-  const joinDs = joinDateStrOf(currentUid);
-  table.innerHTML = buildWeekHistoryHTML(dates, perDate, joinDs);
+  const uid = currentUid;
+  const [perDate, optedOut] = await Promise.all([Promise.all(dates.map(fetchDayAnswers)), fetchLotteryOptOuts(dates[0])]);
+  if(currentUid!==uid) return;
+  const joinDs = joinDateStrOf(uid);
+  table.innerHTML = buildWeekHistoryHTML(dates, perDate, joinDs, uid, '', optedOut.has(uid));
+  const note = table.parentElement.querySelector('.week-lottery-optout-note') || document.createElement('p');
+  note.className='muted week-lottery-optout-note';
+  note.textContent=optedOut.has(uid)?window.BH_I18N.pick("Bu hafta hediye kurasına dahil değilsin.","You are not participating in this week's gift draw."):'';
+  note.hidden=!optedOut.has(uid);
+  table.after(note);
   markLoaded(table);
 }
 document.getElementById('mWeekPrevBtn').addEventListener('click', ()=>{ memberWeekOffset -= 1; renderMemberOwnWeek(); });
@@ -2051,7 +2068,89 @@ export function materialBookCover(title,cover,extraClass=''){
  return `<span class="material-book-cover ${extraClass}">${placeholderCoverHtml(title)}${url?`<img src="${escapeHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`:''}</span>`;
 }
 export function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+// The callable reports the upcoming week and allowance using the server clock. Never
+// optimistically show a successful pause before the server has accepted it.
+let lotteryOptOutRevision=0, lotteryOptOutSavingUid=null;
+function lotteryOptOutDate(date){
+  return new Intl.DateTimeFormat(window.BH_I18N.locale,{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(date+'T00:00:00Z'));
+}
+function lotteryOptOutRange(start,end){ return lotteryOptOutDate(start)+' – '+lotteryOptOutDate(end); }
+async function renderLotteryOptOutSettings(){
+  const uid=currentUid;
+  if(!uid || lotteryOptOutSavingUid===uid) return;
+  const pick=window.BH_I18N.pick;
+  let card=document.getElementById('lotteryOptOutCard');
+  if(!card){
+    card=document.createElement('div');
+    card.className='card';
+    card.id='lotteryOptOutCard';
+    card.innerHTML=`<h2>${pick('Hediye kurası','Gift draw')}</h2>
+      <p class="muted">${pick('Ayda iki kez bir sonraki haftanın hediye kurasına katılmamayı seçebilirsin. Okuma kayıtların, serilerin ve rozetlerin normal şekilde devam eder.','Twice a month, you can skip the next weekly gift draw. Your reading records, streaks and badges continue as usual.')}</p>
+      <div id="lotteryOptOutState" aria-live="polite"></div>
+      <button type="button" id="lotteryOptOutBtn" class="secondary" style="width:100%;margin-top:10px;" disabled></button>`;
+    const host=document.getElementById('tab-settings');
+    const links=host.querySelector(':scope > .settings-list');
+    if(links) links.before(card); else host.append(card);
+    materialSettingsPresentation();
+  }
+  const revision=++lotteryOptOutRevision;
+  const status=card.querySelector('#lotteryOptOutState'), button=card.querySelector('#lotteryOptOutBtn');
+  const call=httpsCallable(cloudFunctions,'weeklyLotteryOptOut');
+  const stillCurrent=()=>uid===currentUid && revision===lotteryOptOutRevision;
+  const render=(state, message='')=>{
+    const range=lotteryOptOutRange(state.weekStart,state.weekEnd);
+    const month=new Intl.DateTimeFormat(window.BH_I18N.locale,{month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(state.month+'-01T00:00:00Z'));
+    const remaining=pick(`${month}: ${state.remaining}/${state.limit} hakkın kaldı.`,`${month}: ${state.remaining}/${state.limit} skips remaining.`);
+    status.innerHTML=`<p><b>${pick('Sonraki okuma haftası','Next reading week')}: ${range}</b></p>
+      <p>${state.optedOut?pick('Kuraya katılmayacaksın.','You will not enter the draw.'):pick('Normal katılım kuralları geçerli.','Normal participation rules apply.')}</p>
+      <p class="muted">${escapeHtml(remaining)}</p>
+      <p class="muted">${pick('Son değişiklik:','Change until:')} ${lotteryOptOutDate(state.weekStart)} 06:00 (TR)</p>
+      ${state.currentOptOut?`<p class="muted">${pick('Devam eden hafta da kura dışında.','You are also exempt from the current week’s draw.')} (${lotteryOptOutRange(state.currentWeek,state.currentWeekEnd)})</p>`:''}
+      ${message?`<p role="alert">${escapeHtml(message)}</p>`:''}`;
+    button.textContent=state.optedOut?pick('Vazgeç, kuraya katıl','Cancel skip and participate'):pick('Sonraki haftanın kurasına katılma','Skip next week’s draw');
+    button.disabled=!state.optedOut && state.remaining===0;
+    button.onclick=async()=>{
+      button.disabled=true;
+      lotteryOptOutSavingUid=uid;
+      let error='';
+      try{
+        await call({weekStart:state.weekStart,optOut:!state.optedOut});
+        if(uid===currentUid){
+          hubPreviews.invalidate('club');
+          showToast(pick('Kura tercihin kaydedildi.','Your draw preference was saved.'));
+        }
+      }catch(e){
+        error=e.details?.reason==='deadline'?pick('Seçim süresi doldu.','The booking deadline has passed.'):e.details?.reason==='limit'?pick('Aylık iki hakkın doldu.','Your monthly allowance has been used.'):pick('Tercihin doğrulanamadı. Tekrar kontrol et.','Your preference could not be verified. Please check again.');
+      }finally{
+        if(lotteryOptOutSavingUid===uid) lotteryOptOutSavingUid=null;
+      }
+      if(!stillCurrent()) return;
+      await load(error);
+    };
+  };
+  async function load(message=''){
+    button.disabled=true;
+    button.textContent=pick('Yükleniyor…','Loading…');
+    button.onclick=null;
+    status.textContent=message;
+    try{
+      const result=await call({});
+      if(stillCurrent()) render(result.data,message);
+    }catch(e){
+      if(!stillCurrent()) return;
+      status.textContent=pick('Kura tercihin şu an yüklenemedi.','Your draw preference could not be loaded.');
+      button.textContent=pick('Tekrar dene','Try again');
+      button.disabled=false;
+      button.onclick=()=>load(message);
+    }
+  }
+  await load();
+}
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden && activeTab==='settings' && currentUid) renderLotteryOptOutSettings();
+});
 async function renderSettingsTab(){
+  if(activeTab==='settings') renderLotteryOptOutSettings();
   document.getElementById('settingsPasswordError').textContent = '';
   const pwCard = document.getElementById('settingsChangePasswordBtn').closest('.card');
   pwCard.style.display = isGoogleUser() ? 'none' : 'block';
@@ -2791,9 +2890,9 @@ export const hubPreviews=(()=>{
  async function club(uid){
   await Promise.all([
    safe('records',async()=>{
-    const rows=await computeWeekStats(getMonday(nowLogical()));const me=rows.find(x=>x.uid===uid);const classified=rows.filter(x=>x.marked>0);
-    const status=!me?.marked?metric(window.BH_I18N.pick("Bu haftaki durumun","Your status this week"),window.BH_I18N.pick("Henüz kayıt yok","No records yet"),window.BH_I18N.pick("İlk okumanı işaretleyebilirsin.","You can record your first reading day."),'·'):me.miss>=2?metric(window.BH_I18N.pick("Bu haftaki durumun","Your status this week"),window.BH_I18N.pick("Cezalı","Penalty"),`${me.read} okuma · ${me.miss} okunmayan gün`,'×','hp-danger'):me.miss===1?metric(window.BH_I18N.pick("Bu haftaki durumun","Your status this week"),window.BH_I18N.pick("Pas","Pass"),`${me.read} okuma · 1 pas`,'−','hp-pass'):metric(window.BH_I18N.pick("Bu haftaki durumun","Your status this week"),window.BH_I18N.pick("Tam okuyan","Read every day"),window.BH_I18N.template`${me.read} okuma · Şu ana kadarki kayıtların`,'✓','hp-ok');
-    return [status,{label:window.BH_I18N.pick("Kulübün bu haftası","The club this week"),stats:[{icon:'✓',tone:'hp-ok',value:classified.filter(x=>!x.miss).length,label:window.BH_I18N.pick("Tam okuyan","Read every day")},{icon:'−',tone:'hp-pass',value:classified.filter(x=>x.miss===1).length,label:window.BH_I18N.pick("Pas","Pass")},{icon:'×',tone:'hp-danger',value:classified.filter(x=>x.miss>=2).length,label:window.BH_I18N.pick("Cezalı","Penalty")}],detail:window.BH_I18N.template`${rows.length-classified.length} kişi için henüz haftalık kayıt yok`}];
+    const rows=await computeWeekStats(getMonday(nowLogical()));const me=rows.find(x=>x.uid===uid);const classified=rows.filter(x=>x.marked>0&&!x.lotteryOptOut);const exemptCount=rows.filter(x=>x.lotteryOptOut).length;
+    const status=me?.lotteryOptOut?metric(window.BH_I18N.pick('Bu haftaki durumun','Your status this week'),window.BH_I18N.pick('Kura dışı','Draw exempt'),window.BH_I18N.pick(`${me.read} okuma · ${me.miss} okunmayan gün`,`${me.read} read · ${me.miss} missed`),'−'):!me?.marked?metric(window.BH_I18N.pick("Bu haftaki durumun","Your status this week"),window.BH_I18N.pick("Henüz kayıt yok","No records yet"),window.BH_I18N.pick("İlk okumanı işaretleyebilirsin.","You can record your first reading day."),'·'):me.miss>=2?metric(window.BH_I18N.pick("Bu haftaki durumun","Your status this week"),window.BH_I18N.pick("Cezalı","Penalty"),`${me.read} okuma · ${me.miss} okunmayan gün`,'×','hp-danger'):me.miss===1?metric(window.BH_I18N.pick("Bu haftaki durumun","Your status this week"),window.BH_I18N.pick("Pas","Pass"),`${me.read} okuma · 1 pas`,'−','hp-pass'):metric(window.BH_I18N.pick("Bu haftaki durumun","Your status this week"),window.BH_I18N.pick("Tam okuyan","Read every day"),window.BH_I18N.template`${me.read} okuma · Şu ana kadarki kayıtların`,'✓','hp-ok');
+    return [status,{label:window.BH_I18N.pick("Kulübün bu haftası","The club this week"),stats:[{icon:'✓',tone:'hp-ok',value:classified.filter(x=>!x.miss).length,label:window.BH_I18N.pick("Tam okuyan","Read every day")},{icon:'−',tone:'hp-pass',value:classified.filter(x=>x.miss===1).length,label:window.BH_I18N.pick("Pas","Pass")},{icon:'×',tone:'hp-danger',value:classified.filter(x=>x.miss>=2).length,label:window.BH_I18N.pick("Cezalı","Penalty")}],detail:window.BH_I18N.pick(`${exemptCount} kura dışı · ${rows.length-classified.length-exemptCount} kayıtsız`,`${exemptCount} draw exempt · ${rows.length-classified.length-exemptCount} no records`)}];
    },uid),
    safe('badges',async()=>{
     // Read each day once for all members instead of 61 queries per member.
