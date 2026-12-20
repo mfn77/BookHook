@@ -7,10 +7,49 @@
  *
  * The input contains member IDs, reading totals, and join dates. miss is days missed, read is days
  * read, and marked is the number of recorded days; zero excludes a member from the draw. joinedAt
- * breaks ties between members who joined on the same day.
+ * breaks ties between members who joined on the same day. lotteryOptOut excludes members from both pools
+ * without altering their reading totals.
  */
 
 export const LOTTERY_ALGO = 'hic-kazanmayan-oncelikli-v2';
+
+// A reading week starts on Monday at 06:00 in Türkiye (UTC+3, no DST).
+// A pause is booked for the NEXT reading week; its start is also the editing deadline.
+export const LOTTERY_OPT_OUT_LIMIT = 2;
+export function lotteryWeekStart(now = new Date()){
+  const day = new Date(now.getTime() - 3*60*60*1000); // Istanbul time minus six hours
+  day.setUTCDate(day.getUTCDate() - (day.getUTCDay()+6)%7);
+  return day.toISOString().slice(0,10);
+}
+function offsetDateStr(dateStr, days){
+  const day = new Date(dateStr+'T00:00:00Z');
+  day.setUTCDate(day.getUTCDate()+days);
+  return day.toISOString().slice(0,10);
+}
+export function lotteryOptOutState(weeks = [], now = new Date()){
+  const currentWeek = lotteryWeekStart(now);
+  const weekStart = offsetDateStr(currentWeek,7);
+  const month = weekStart.slice(0,7);
+  const used = new Set(weeks.filter(w=>w.slice(0,7)===month)).size;
+  return {
+    currentWeek, currentWeekEnd:offsetDateStr(currentWeek,6), currentOptOut:weeks.includes(currentWeek),
+    weekStart, weekEnd:offsetDateStr(weekStart,6), month,
+    deadline:weekStart+'T06:00:00+03:00',
+    optedOut:weeks.includes(weekStart), remaining:Math.max(0,LOTTERY_OPT_OUT_LIMIT-used),
+    limit:LOTTERY_OPT_OUT_LIMIT
+  };
+}
+// Pure state transition: stale requests never apply to a different week, and cancelling a
+// reservation before its deadline returns the right to the same calendar month's allowance.
+export function changeLotteryOptOut(weeks, weekStart, optOut, now = new Date()){
+  const state = lotteryOptOutState(weeks,now);
+  if(weekStart!==state.weekStart) return {error:'deadline'};
+  if(optOut===state.optedOut) return {weeks, state};
+  if(optOut && state.remaining===0) return {error:'limit'};
+  const nextWeeks = optOut ? [...weeks,weekStart].sort() : weeks.filter(w=>w!==weekStart);
+  return {weeks:nextWeeks, state:lotteryOptOutState(nextWeeks,now)};
+}
+
 
 function shuffle(arr){
   const a = arr.slice();
@@ -68,7 +107,7 @@ function tierPoolsEmpty(tier){ return tier.neverWonQueue.length===0 && tier.ever
  * per member and total gifts in earlier draws (see drawHistory).
  */
 export function runLottery(statsArr, previousWinners, winCounts, totalGiftsGivenSoFar){
-  const eligible = statsArr.filter(s=>s.marked>0);
+  const eligible = statsArr.filter(s=>s.marked>0 && !s.lotteryOptOut);
   const givers = shuffle(eligible.filter(s=>s.miss>=2));
   const tier1Base = shuffle(eligible.filter(s=>s.miss===0));
   const tier2Base = shuffle(eligible.filter(s=>s.miss===1));
@@ -117,13 +156,13 @@ export function drawHistory(draws, excludeWeekId, prevWeekId){
  * no records that week).
  */
 export function lotteryRank(s, wins){
-  if(!s || !(s.marked>0) || s.miss>=2) return null;
+  if(!s || s.lotteryOptOut || !(s.marked>0) || s.miss>=2) return null;
   return (s.miss===1?2:0) + (wins>0?1:0);
 }
 /*
  * Checks a draw result against the rules. Returns no UI text; for every member who never won and wasn't
  * picked it returns a reason code: 'no-records' | 'cezali' (giver) | 'should-have' | 'pasli' (one miss)
- * | 'not-enough'
+ * | 'not-enough' | 'opt-out'
  */
 export function checkDrawRules(draw, stats, winCounts){
   const byUid = new Map(stats.map(s=>[s.uid,s]));
@@ -146,7 +185,7 @@ export function checkDrawRules(draw, stats, winCounts){
   }
   const receiverInfo = [...receivers].map(uid=>({uid, stat:byUid.get(uid), wins:winCounts[uid]||0}));
   const skippedNeverWon = stats.filter(s=> !(winCounts[s.uid]>0) && !receivers.has(s.uid)).map(s=>{
-    const reason = !(s.marked>0) ? 'no-records'
+    const reason = s.lotteryOptOut ? 'opt-out' : !(s.marked>0) ? 'no-records'
       : s.miss>=2 ? 'cezali'
       : violations.some(v=>v.shouldHave===s.uid) ? 'should-have'
       : s.miss===1 ? 'pasli'
